@@ -151,6 +151,8 @@ void FileBrowserTest::aFileIsReadAndTracedAcrossARename() {
     QCOMPARE(files->changesView()->splitPaneBlocks(0), files->changesView()->splitPaneBlocks(1));
 
     // Line two was written by the first commit and changed by the second, nothing else.
+    // A previous whole-file stream must not append to the new line history.
+    files->showFileHistory();
     files->showLineHistory(2, 2);
     QTRY_VERIFY(!files->busy() && files->historyRowsForDiagnostics().size() == 3);
     history = files->historyRowsForDiagnostics();

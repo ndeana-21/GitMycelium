@@ -14,6 +14,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -3220,58 +3222,68 @@ std::vector<BlameLine> Repository::blame(const std::string& workDir, const std::
     return out;
 }
 
-std::vector<FileHistoryEntry> Repository::fileHistory(const std::string& workDir,
-                                                       const std::string& path,
-                                                       const std::string& revision) {
+std::vector<FileHistoryEntry> Repository::fileHistory(
+    const std::string& workDir, const std::string& path, const std::string& revision,
+    const std::function<bool(std::vector<FileHistoryEntry>)>& batch) {
     if (workDir.empty()) {
         fail("cannot read file history in a bare repository");
     }
-    // A record separator before each commit, a tab between fields (a subject holds
-    // spaces), and the path the file had in that commit after the header.
-    std::vector<std::string> args = {"-c", "core.quotepath=false", "log", "--follow",
-                                     "--name-only", "--format=%x1e%H%x09%at%x09%an%x09%s"};
+    // With -z the path ends in NUL, so even a sparse match can be shown before
+    // Git finds the next commit. One --follow walk keeps the name across renames.
+    std::vector<std::string> args = {"log", "--follow", "-z", "--name-only", "--no-show-signature",
+                                     "--format=%H%x09%at%x09%an%x09%s"};
     if (!revision.empty()) {
         args.push_back(revision);
     }
     args.push_back("--");
     args.push_back(path);
-    const ProcessResult run = runGit(args, workDir);
-    if (run.exitCode != 0) {
-        fail("cannot read the history of " + path + ": " + failureText(run));
-    }
 
+    using Clock = std::chrono::steady_clock;
+    auto next = Clock::now();
     std::vector<FileHistoryEntry> out;
-    std::size_t start = run.out.find('\x1e');
-    while (start != std::string::npos) {
-        const std::size_t end = run.out.find('\x1e', start + 1);
-        const std::string record = run.out.substr(start + 1, end == std::string::npos
-                                                                  ? std::string::npos
-                                                                  : end - start - 1);
-        start = end;
-        const std::size_t eol = record.find('\n');
-        const std::string header = record.substr(0, eol);
-        const std::size_t t1 = header.find('\t');
-        const std::size_t t2 = t1 == std::string::npos ? std::string::npos : header.find('\t', t1 + 1);
-        const std::size_t t3 = t2 == std::string::npos ? std::string::npos : header.find('\t', t2 + 1);
-        if (t3 == std::string::npos) {
-            continue;
-        }
-        FileHistoryEntry entry;
-        entry.id = header.substr(0, t1);
-        entry.whenUnix = std::stoll(header.substr(t1 + 1, t2 - t1 - 1));
-        entry.author = header.substr(t2 + 1, t3 - t2 - 1);
-        entry.summary = header.substr(t3 + 1);
-        std::istringstream names(eol == std::string::npos ? std::string() : record.substr(eol + 1));
-        for (std::string line; std::getline(names, line);) {
-            if (!line.empty()) {
-                entry.path = line;
+    std::string pending;
+    bool cancelled = false;
+    const auto run = runGit(args, workDir, [&](std::string_view chunk) {
+        pending.append(chunk);
+        std::size_t start = 0;
+        while (true) {
+            const auto header = pending.find('\0', start);
+            if (header == std::string::npos) {
                 break;
             }
+            const auto end = pending.find('\0', header + 1);
+            if (end == std::string::npos) {
+                break;
+            }
+            const auto fields = std::string_view(pending).substr(start, header - start);
+            start = end + 1;
+            const auto t1 = fields.find('\t');
+            const auto t2 = fields.find('\t', t1 + 1);
+            const auto t3 = fields.find('\t', t2 + 1);
+            FileHistoryEntry entry;
+            if (t1 == fields.npos || t2 == fields.npos || t3 == fields.npos ||
+                std::from_chars(fields.data() + t1 + 1, fields.data() + t2, entry.whenUnix).ec != std::errc{}) {
+                continue;
+            }
+            entry.id = fields.substr(0, t1);
+            entry.author = fields.substr(t2 + 1, t3 - t2 - 1);
+            entry.summary = fields.substr(t3 + 1);
+            entry.path = end > header + 2 ? pending.substr(header + 2, end - header - 2) : path;
+            out.push_back(std::move(entry));
+            if (batch && (out.size() >= 32 || Clock::now() >= next)) {
+                if (!batch(std::move(out))) {
+                    cancelled = true;
+                    return false;
+                }
+                out.clear();
+                next = Clock::now() + std::chrono::milliseconds(80);
+            }
         }
-        if (entry.path.empty()) {
-            entry.path = path;
-        }
-        out.push_back(std::move(entry));
+        pending.erase(0, start);
+        return true;
+    });
+    if (!cancelled && run.exitCode != 0) {
+        fail("cannot read the history of " + path + ": " + failureText(run));
     }
     return out;
 }

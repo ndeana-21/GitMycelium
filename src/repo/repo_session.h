@@ -216,6 +216,9 @@ public:
     std::vector<BlameLine> blame(const QString& path, const QString& revision = {}) const;
     std::vector<FileHistoryEntry> fileHistory(const QString& path,
                                               const QString& revision = QString()) const;
+    /// Delivers ordered batches on the session thread. Destroying receiver cancels delivery.
+    void requestFileHistory(QObject* receiver, const QString& path, const QString& revision,
+                            std::function<void(std::vector<FileHistoryEntry>, bool done)> receive);
     std::vector<TreeEntry> treeEntries(const QString& revision, const QString& directory) const;
     QString commitFilePatch(const QString& commit, const QString& path) const;
     std::vector<std::string> workingTreeFiles() const;

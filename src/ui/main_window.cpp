@@ -2734,24 +2734,31 @@ void MainWindow::showFileHistory(const QString& path) {
         setStatus(QStringLiteral("Select a file first."));
         return;
     }
-    const auto showHistory = [this, path, token = m_documentToken]
-                             (std::vector<FileHistoryEntry> entries) {
-        if (token != m_documentToken || path != m_renderedPath) {
-            return;
-        }
-        setStatus(QString());
-        FileHistoryDialog dialog(path, entries, this);
+    if (!m_asyncReads) {
+        FileHistoryDialog dialog(path, this);
+        dialog.append(m_session->fileHistory(path), true);
         if (dialog.exec() == QDialog::Accepted && !dialog.selectedCommit().isEmpty()) {
             selectCommit(dialog.selectedCommit());
         }
-    };
-    if (!m_asyncReads) {
-        showHistory(m_session->fileHistory(path));
         return;
     }
-    setStatus(QStringLiteral("Reading history of %1…").arg(path));
-    m_session->readAsync<std::vector<FileHistoryEntry>>(
-        this, [path](RepoSession& session) { return session.fileHistory(path); }, showHistory);
+    QTimer::singleShot(0, this, [this, path, token = m_documentToken] {
+        if (token != m_documentToken || path != m_renderedPath) {
+            return;
+        }
+        auto* dialog = new FileHistoryDialog(path, this);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        connect(dialog, &QDialog::accepted, this, [this, dialog, session = QPointer<RepoSession>(m_session)] {
+            if (session && session == m_session && !dialog->selectedCommit().isEmpty()) {
+                selectCommit(dialog->selectedCommit());
+            }
+        });
+        dialog->open();
+        m_session->requestFileHistory(dialog, path, {},
+            [dialog](std::vector<FileHistoryEntry> entries, bool done) {
+                dialog->append(entries, done);
+            });
+    });
 }
 
 void MainWindow::showReflog() {

@@ -321,6 +321,7 @@ void FileBrowser::setSession(RepoSession* session) {
     m_revision.clear();
     m_workingTree = false;
     ++m_generation;
+    m_historyReader.reset();
     m_model->clear();
     m_history->clear();
     m_entries.clear();
@@ -357,6 +358,7 @@ void FileBrowser::setWorkingTree(const QString& label) {
 
 void FileBrowser::reload() {
     ++m_generation;
+    m_historyReader.reset();
     m_model->clear();
     m_workingFolders.clear();
     m_workingFoldersRead = false;
@@ -654,18 +656,17 @@ void FileBrowser::showFileHistory() {
     if (!m_session || m_openPath.isEmpty()) {
         return;
     }
-    const quint64 generation = m_generation;
-    const QString revision = m_revision;
-    const QString path = m_openPath;
-    m_historyTitle->setFullText(QStringLiteral("History of %1 — reading…").arg(path));
-    track(true);
-    m_session->readAsync<std::vector<FileHistoryEntry>>(
-        this,
-        [revision, path](RepoSession& session) { return session.fileHistory(path, revision); },
-        [this, generation, path](std::vector<FileHistoryEntry> entries) {
-            track(false);
-            if (generation == m_generation && path == m_openPath) {
-                fillHistory(entries, QStringLiteral("History of %1").arg(path));
+    const QString title = QStringLiteral("History of %1").arg(m_openPath);
+    m_historyTitle->setFullText(title + QStringLiteral(" — reading…"));
+    m_entries.clear();
+    m_history->clear();
+    ++m_historyEntry;
+    m_historyReader = std::make_unique<QObject>();
+    m_session->requestFileHistory(m_historyReader.get(), m_openPath, m_revision,
+        [this, title](std::vector<FileHistoryEntry> entries, bool done) {
+            appendHistory(std::move(entries), title, done);
+            if (done) {
+                m_historyReader.reset();
             }
         });
 }
@@ -674,7 +675,7 @@ void FileBrowser::showLineHistory(int first, int last) {
     if (!m_session || m_openPath.isEmpty() || first < 1 || last < first) {
         return;
     }
-    const quint64 generation = m_generation;
+    m_historyReader = std::make_unique<QObject>();
     // The working tree's lines are asked of HEAD: `git log -L` reads committed text.
     const QString revision = m_workingTree ? QStringLiteral("HEAD") : m_revision;
     const QString path = m_openPath;
@@ -687,24 +688,23 @@ void FileBrowser::showLineHistory(int first, int last) {
         title += QStringLiteral(" (as committed in HEAD)");
     }
     m_historyTitle->setFullText(title + QStringLiteral(" — reading…"));
-    track(true);
     m_session->readAsync<std::vector<FileHistoryEntry>>(
         this,
         [revision, path, first, last](RepoSession& session) {
             return session.lineHistory(revision, path, first, last);
         },
-        [this, generation, path, title](std::vector<FileHistoryEntry> entries) {
-            track(false);
-            if (generation == m_generation && path == m_openPath) {
-                fillHistory(entries, title);
+        [this, title, reader = QPointer<QObject>(m_historyReader.get())](std::vector<FileHistoryEntry> entries) {
+            if (reader) {
+                m_entries.clear();
+                m_history->clear();
+                appendHistory(std::move(entries), title, true);
+                m_historyReader.reset();
             }
         });
 }
 
-void FileBrowser::fillHistory(const std::vector<FileHistoryEntry>& entries, const QString& title) {
-    m_entries = entries;
-    m_history->clear();
-    for (const FileHistoryEntry& entry : entries) {
+void FileBrowser::appendHistory(std::vector<FileHistoryEntry> entries, const QString& title, bool done) {
+    for (auto& entry : entries) {
         auto* item = new QTreeWidgetItem(m_history);
         item->setText(0, QString::fromStdString(entry.id).left(8));
         item->setText(1, QString::fromStdString(entry.summary));
@@ -712,10 +712,14 @@ void FileBrowser::fillHistory(const std::vector<FileHistoryEntry>& entries, cons
         item->setText(3, timeText(entry.whenUnix));
         item->setToolTip(1, QString::fromStdString(entry.summary));
         item->setFont(0, theme::monoFont());
+        m_entries.push_back(std::move(entry));
     }
-    m_history->resizeColumnToContents(0);
-    m_history->resizeColumnToContents(3);
-    m_historyTitle->setFullText(QStringLiteral("%1 · %2 commit(s)").arg(title).arg(entries.size()));
+    if (done || m_entries.size() == entries.size()) {
+        m_history->resizeColumnToContents(0);
+        m_history->resizeColumnToContents(3);
+    }
+    m_historyTitle->setFullText(QStringLiteral("%1 · %2 commit(s)").arg(title).arg(m_entries.size())
+                                + (done ? QString() : QStringLiteral(" — reading…")));
 }
 
 void FileBrowser::showHistoryEntry(int row) {

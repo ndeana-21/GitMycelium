@@ -75,6 +75,7 @@ private slots:
     void blameOfTheWorkingTreeMarksUncommittedLines();
     void fileHistoryFollowsARename();
     void fileHistoryIsNewestFirst();
+    void fileHistoryStreamsInOrder();
 
 private:
     bool commit(const QString& message);
@@ -165,6 +166,8 @@ void BlameTest::fileHistoryFollowsARename() {
             .split(QLatin1Char('\n'), Qt::SkipEmptyParts);
     QCOMPARE(history.size(), static_cast<std::size_t>(expected.size()));
     QCOMPARE(history.size(), std::size_t(3));
+    QCOMPARE(history.front().path, std::string("renamed.txt"));
+    QCOMPARE(history.back().path, std::string("file.txt"));
     QStringList ours;
     for (const FileHistoryEntry& entry : history) {
         ours << QString::fromStdString(entry.id);
@@ -181,6 +184,41 @@ void BlameTest::fileHistoryIsNewestFirst() {
     QCOMPARE(history.size(), std::size_t(2));
     QCOMPARE(QString::fromStdString(history.front().id), gitOut(m_path, {"rev-parse", "HEAD"}).trimmed());
     QCOMPARE(QString::fromStdString(history.back().id), m_c1.left(40));
+}
+
+void BlameTest::fileHistoryStreamsInOrder() {
+    for (int i = 0; i < 35; ++i) {
+        QVERIFY(writeFile(m_path, "file.txt", QString::number(i)));
+        QVERIFY(commit(QStringLiteral("change %1").arg(i)));
+    }
+    RepoSession session;
+    QVERIFY(session.open(m_path));
+    const auto expected = gitOut(m_path, {"log", "--follow", "--format=%H", "--", "file.txt"})
+                              .split('\n', Qt::SkipEmptyParts);
+    QStringList ids;
+    QList<int> sizes;
+    bool finished = false;
+    session.requestFileHistory(this, "file.txt", "HEAD",
+        [&](std::vector<FileHistoryEntry> entries, bool done) {
+            QVERIFY(!finished);
+            sizes.append(static_cast<int>(entries.size()));
+            QVERIFY(entries.size() <= 32);
+            for (const auto& entry : entries) {
+                ids << QString::fromStdString(entry.id);
+            }
+            finished = done;
+        });
+    QTRY_VERIFY(finished);
+    QVERIFY(sizes.size() >= 3);
+    QCOMPARE(sizes.first(), 1);
+    QCOMPARE(ids, expected);
+    finished = false;
+    session.requestFileHistory(this, "absent", {},
+        [&](std::vector<FileHistoryEntry> entries, bool done) {
+            QVERIFY(entries.empty());
+            finished = done;
+        });
+    QTRY_VERIFY(finished);
 }
 
 QTEST_MAIN(BlameTest)

@@ -420,6 +420,32 @@ std::vector<FileHistoryEntry> RepoSession::fileHistory(const QString& path,
     }
 }
 
+void RepoSession::requestFileHistory(
+    QObject* receiver, const QString& path, const QString& revision,
+    std::function<void(std::vector<FileHistoryEntry>, bool)> receive) {
+    const QPointer<QObject> target(receiver);
+    const auto deliver = [this, target, receive](std::vector<FileHistoryEntry> entries, bool done) {
+        if (!m_alive.load() || !target) {
+            return false;
+        }
+        return QMetaObject::invokeMethod(this, [target, receive, entries = std::move(entries), done]() mutable {
+            if (target) {
+                receive(std::move(entries), done);
+            }
+        }, Qt::QueuedConnection);
+    };
+    startWorker([this, path, revision, deliver] {
+        std::vector<FileHistoryEntry> tail;
+        try {
+            tail = Repository::fileHistory(paths().workDir, path.toStdString(), revision.toStdString(),
+                [&](std::vector<FileHistoryEntry> entries) { return deliver(std::move(entries), false); });
+        } catch (const std::exception& e) {
+            emit readFailed(QString::fromUtf8(e.what()));
+        }
+        deliver(std::move(tail), true);
+    });
+}
+
 std::vector<TreeEntry> RepoSession::treeEntries(const QString& revision,
                                                 const QString& directory) const {
     return readOr(std::vector<TreeEntry>{}, [&](Repository& repo) {

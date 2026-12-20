@@ -102,9 +102,10 @@ public:
 
     /// The commits that touched `path`, newest first, following renames
     /// (`git log --follow`); libgit2's revwalk has no equivalent.
-    static std::vector<FileHistoryEntry> fileHistory(const std::string& workDir,
-                                                      const std::string& path,
-                                                      const std::string& revision);
+    /// When streaming, returns only the final partial batch. Returning false stops Git.
+    static std::vector<FileHistoryEntry> fileHistory(
+        const std::string& workDir, const std::string& path, const std::string& revision,
+        const std::function<bool(std::vector<FileHistoryEntry>)>& batch = {});
     /// The entries of `directory` (empty for the top) in `revision`'s tree: folders
     /// first, then by name.
     std::vector<TreeEntry> treeEntries(const std::string& revision,

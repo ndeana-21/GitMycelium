@@ -10,22 +10,33 @@
 
 namespace gk {
 
-FileHistoryDialog::FileHistoryDialog(const QString& path,
-                                     const std::vector<FileHistoryEntry>& entries,
-                                     QWidget* parent)
-    : QDialog(parent) {
+FileHistoryDialog::FileHistoryDialog(const QString& path, QWidget* parent)
+    : QDialog(parent), m_path(path) {
     setWindowTitle(QStringLiteral("File History — %1").arg(path));
     setModal(true);
     resize(640, 420);
 
     auto* layout = new QVBoxLayout(this);
-    auto* header = new QLabel(QStringLiteral("%1 commit(s) touched %2").arg(entries.size()).arg(path),
-                              this);
-    header->setStyleSheet(QStringLiteral("color: %1;").arg(theme::textDim().name()));
-    layout->addWidget(header);
+    m_header = new QLabel(this);
+    m_header->setStyleSheet(QStringLiteral("color: %1;").arg(theme::textDim().name()));
+    layout->addWidget(m_header);
 
     m_list = new QListWidget(this);
     m_list->setAlternatingRowColors(true);
+    m_list->setUniformItemSizes(true);
+    append({}, false);
+    layout->addWidget(m_list, 1);
+
+    auto* buttons = new QVBoxLayout();
+    auto* close = new QPushButton(QStringLiteral("Close"), this);
+    connect(close, &QPushButton::clicked, this, &QDialog::reject);
+    buttons->addWidget(close);
+    layout->addLayout(buttons);
+
+    connect(m_list, &QListWidget::itemDoubleClicked, this, [this] { accept(); });
+}
+
+void FileHistoryDialog::append(const std::vector<FileHistoryEntry>& entries, bool done) {
     for (const FileHistoryEntry& entry : entries) {
         const QString when = QDateTime::fromSecsSinceEpoch(entry.whenUnix)
                                  .toString(QStringLiteral("yyyy-MM-dd HH:mm"));
@@ -37,15 +48,8 @@ FileHistoryDialog::FileHistoryDialog(const QString& path,
         item->setToolTip(QString::fromStdString(entry.summary));
         item->setText(item->text() + QStringLiteral("  ") + QString::fromStdString(entry.summary));
     }
-    layout->addWidget(m_list, 1);
-
-    auto* buttons = new QVBoxLayout();
-    auto* close = new QPushButton(QStringLiteral("Close"), this);
-    connect(close, &QPushButton::clicked, this, &QDialog::reject);
-    buttons->addWidget(close);
-    layout->addLayout(buttons);
-
-    connect(m_list, &QListWidget::itemDoubleClicked, this, [this] { accept(); });
+    m_header->setText(QStringLiteral("%1 commit(s) touched %2").arg(m_list->count()).arg(m_path)
+                      + (done ? QString() : QStringLiteral(" — reading…")));
 }
 
 QString FileHistoryDialog::selectedCommit() const {

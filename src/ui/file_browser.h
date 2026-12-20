@@ -8,6 +8,7 @@
 #include <QWidget>
 
 #include <map>
+#include <memory>
 #include <vector>
 
 class QModelIndex;
@@ -87,7 +88,7 @@ public:
     bool modified() const;
 
     /// For headless checks.
-    bool busy() const { return m_pending > 0; }
+    bool busy() const { return m_pending > 0 || m_historyReader; }
     QStringList treeRowsForDiagnostics() const;
     QStringList historyRowsForDiagnostics() const;
     QString viewerTitle() const;
@@ -112,7 +113,7 @@ private:
     /// has not been read yet and carrying on when it arrives.
     void revealOpenFile();
     void onActivated(const QModelIndex& index);
-    void fillHistory(const std::vector<FileHistoryEntry>& entries, const QString& title);
+    void appendHistory(std::vector<FileHistoryEntry> entries, const QString& title, bool done);
     void showViewerMenu(const QPoint& pos);
     void setContent(const QString& title, const QString& text, bool editable);
     void updateSaveState();
@@ -129,6 +130,7 @@ private:
     QString m_revealPath;
     QString m_contentTitle;
     quint64 m_generation = 0;
+    std::unique_ptr<QObject> m_historyReader;
     quint64 m_historyEntry = 0;
     int m_pending = 0;
     bool m_crlf = false;
