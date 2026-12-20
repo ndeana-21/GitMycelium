@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(gitmycelium VERSION 1.4.1
+project(gitmycelium VERSION 1.4.2
         DESCRIPTION "A fast, native Git client for large repositories"
         LANGUAGES CXX)
 

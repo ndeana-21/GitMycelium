@@ -4,6 +4,31 @@ All notable changes to GitMycelium are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.4.2] - 2026-12-20
+
+### Changed
+
+- File History and the Files tab show the first matching commit as soon as Git
+  finds it, then add older commits in batches while keeping your selection.
+- Merge previews, merges, squash merges and rebases run in the background.
+- Focusing a branch in a large graph, filtering branches and refreshing large
+  lists of changed files are faster. The current working tree appears before
+  Git finishes checking linked worktrees.
+
+### Fixed
+
+- Choosing a side in the conflict editor updates only that conflict. Refreshing
+  the same conflict preserves your choices and manual edits.
+- Large blocks of deleted lines now respect the diff viewer's 5,000-line limit.
+  Binary diffs defer loading file contents until requested.
+- Turning on Blame from the command palette no longer starts Git twice.
+
+### Downloads
+
+- **Linux x86_64:** `GitMycelium-1.4.2-x86_64.AppImage`.
+- **macOS (Apple Silicon):** `GitMycelium-1.4.2-arm64.dmg`.
+- **Windows x86_64:** `GitMycelium-1.4.2-windows-x86_64.zip`.
+
 ## [1.4.1] - 2026-10-29
 
 ### Added
