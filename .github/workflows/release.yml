@@ -136,8 +136,8 @@ jobs:
 
   macos-dmg:
     name: macOS DMG
-    # macos-14 is Apple Silicon, the only macOS target.
-    runs-on: macos-14
+    # macos-15 is Apple Silicon, the only macOS target.
+    runs-on: macos-15
     env:
       MACOSX_DEPLOYMENT_TARGET: '12.0'
 

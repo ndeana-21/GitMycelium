@@ -12,9 +12,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS runner macos-14 is Apple Silicon (arm64) — the only macOS target
+        # macOS runner macos-15 is Apple Silicon (arm64) — the only macOS target
         # this project supports.
-        os: [ubuntu-24.04, macos-14]
+        os: [ubuntu-24.04, macos-15]
 
     steps:
       - uses: actions/checkout@v5
