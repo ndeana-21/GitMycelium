@@ -6,17 +6,25 @@
 #include "git/repository.h"
 #include "repo/repo_session.h"
 #include "ui/commit_graph_view.h"
+#include "ui/conflict_view.h"
+#include "ui/graph_operation_panel.h"
+#include "ui/file_history_dialog.h"
 #include "ui/diff_view.h"
 #include "ui/working_tree_panel.h"
 #include "ui/main_window.h"
+#include "ui/rebase_editor.h"
 #include "model/commit_model.h"
 #include "graph/graph_layout.h"
 
 #include <QDir>
 #include <QFile>
 #include <QLabel>
+#include <QPushButton>
 #include <QSignalSpy>
 #include <QTemporaryDir>
+#include <QTreeView>
+#include <QTextBrowser>
+#include <QTimer>
 #include <QtTest>
 
 #include <algorithm>
@@ -48,6 +56,26 @@ bool hasBranch(const std::vector<RefInfo>& refs, const std::string& name) {
     });
 }
 
+class DialogHandler : public QObject {
+public:
+    DialogHandler() { qApp->installEventFilter(this); }
+    int histories = 0;
+    int editors = 0;
+
+    bool eventFilter(QObject* obj, QEvent* event) override {
+        if (event->type() == QEvent::Show) {
+            if (auto* history = qobject_cast<FileHistoryDialog*>(obj)) {
+                ++histories;
+                QTimer::singleShot(0, history, &QDialog::reject);
+            } else if (auto* editor = qobject_cast<RebaseEditor*>(obj)) {
+                ++editors;
+                QTimer::singleShot(0, editor, &QDialog::accept);
+            }
+        }
+        return false;
+    }
+};
+
 bool allReady(const QStringList& state) {
     return std::none_of(state.begin(), state.end(),
                         [](const QString& line) { return line.endsWith(QStringLiteral("loading")); });
@@ -75,11 +103,18 @@ private slots:
     void aCommitsFilesLoadBehindASkeleton();
     void aTabShownBeforeComesBackWithoutSkeletons();
     void aCheckoutRunsOnAWorker();
+    void aDropChecksThenMergesOnAWorker();
+    void aRebaseRunsOnAWorker_data();
+    void aRebaseRunsOnAWorker();
+    void linkedWorktreeChangesArriveAfterTheSnapshot();
+    void binaryContentWaitsForFileView();
+    void blameAndHistoryFollowTheSelectedFile();
     void anUntrackedFileDiffsWithoutWalkingTheTree();
     void anEditMadeOutsideReachesTheOpenDiff();
     void aStashMadeOutsideReloadsTheGraph();
     void aStashMadeInTheWindowReloadsTheGraph();
     void aTabSwitchDoesNotKeepTheOtherTabsFile();
+    void unchangedGroupsKeepTheirSelection();
     void stagingMovesTheFileAtOnce();
     void thePanelStashesTheUnstagedFirst();
 };
@@ -200,6 +235,16 @@ void AsyncReadsTest::aCommitsFilesLoadBehindASkeleton() {
     QVERIFY2(window.loadingStateForDiagnostics().contains(QStringLiteral("files: loading")),
              qPrintable(window.loadingStateForDiagnostics().join(", ")));
     QTRY_VERIFY_WITH_TIMEOUT(allReady(window.loadingStateForDiagnostics()), 5000);
+
+    graph->setCurrentIndex(graph->model()->index(2, 0));
+    graph->setCurrentIndex(graph->model()->index(0, 0));
+    auto* diff = window.findChild<DiffView*>();
+    QVERIFY(diff);
+    QVERIFY(QThreadPool::globalInstance()->waitForDone(5000));
+    QCoreApplication::processEvents();
+    QTRY_VERIFY(allReady(window.loadingStateForDiagnostics()));
+    QVERIFY(diff->document().staging != DiffView::Staging::None);
+    QCOMPARE(diff->document().path, QStringLiteral("f.txt"));
 }
 
 void AsyncReadsTest::aTabShownBeforeComesBackWithoutSkeletons() {
@@ -277,6 +322,199 @@ bool diffShows(const DiffView* view, const std::string& text) {
 
 } // namespace
 
+void AsyncReadsTest::aDropChecksThenMergesOnAWorker() {
+    QVERIFY(git(m_repo, {"checkout", "-qb", "topic"}));
+    QVERIFY(git(m_repo, {"commit", "-qam", "topic change"}));
+    QVERIFY(git(m_repo, {"checkout", "-q", "main"}));
+    QVERIFY(writeFile(m_repo + "/f.txt", "main change\n"));
+    QVERIFY(git(m_repo, {"commit", "-qam", "main change"}));
+
+    MainWindow window;
+    window.setHeadless(true);
+    window.setAsyncReadsEnabled(true);
+    QVERIFY(window.openRepository(m_repo));
+    QTRY_VERIFY(allReady(window.loadingStateForDiagnostics()));
+    auto* graph = window.findChild<CommitGraphView*>();
+    auto* editor = window.findChild<ConflictView*>();
+    QVERIFY(graph && editor);
+    graph->simulateBranchDrop("topic", "main");
+    auto* panel = graph->findChild<GraphOperationPanel*>();
+    QVERIFY(panel && !panel->isHidden());
+    QPushButton* merge = nullptr;
+    for (auto* button : panel->findChildren<QPushButton*>()) {
+        if (button->text().startsWith("Merge ")) {
+            merge = button;
+        }
+    }
+    QVERIFY(merge && !merge->isEnabled());
+    QTRY_VERIFY(merge->isEnabled());
+    const auto labels = panel->findChildren<QLabel*>();
+    QVERIFY(std::any_of(labels.begin(), labels.end(), [](const QLabel* label) {
+        return label->text().contains("f.txt");
+    }));
+
+    merge->click();
+    QVERIFY(graph->busy());
+    emit graph->rebaseRequested("topic", "main");
+    QTRY_VERIFY(!graph->busy());
+    QTRY_COMPARE(editor->unresolvedRegionCount(), 1);
+    QCOMPARE(editor->currentPath(), QStringLiteral("f.txt"));
+    QCOMPARE(revParse(m_repo, "MERGE_HEAD"), revParse(m_repo, "topic"));
+    QVERIFY(editor->setRegionChoice(0, "ours"));
+    editor->reload();
+    QTRY_VERIFY(editor->isEnabled());
+    QCOMPARE(editor->assembledText(), QStringLiteral("main change\n"));
+
+    QSignalSpy completed(editor, &ConflictView::mergeCompleted);
+    QVERIFY(QMetaObject::invokeMethod(editor, "onSaveClicked"));
+    QVERIFY(!editor->isEnabled());
+    QTRY_COMPARE(editor->conflictCount(), 0);
+    QVERIFY(editor->isEnabled());
+    QVERIFY(QMetaObject::invokeMethod(editor, "completeMerge"));
+    QVERIFY(!editor->isEnabled());
+    QTRY_COMPARE(completed.size(), 1);
+    QCOMPARE(revParse(m_repo, "HEAD^2"), revParse(m_repo, "topic"));
+    QCOMPARE(runGit({"show", "HEAD:f.txt"}, m_repo.toStdString()).out, std::string("main change\n"));
+}
+
+void AsyncReadsTest::aRebaseRunsOnAWorker_data() {
+    QTest::addColumn<bool>("interactive");
+    QTest::newRow("switch tabs while rebasing") << false;
+    QTest::newRow("interactive plan") << true;
+}
+
+void AsyncReadsTest::aRebaseRunsOnAWorker() {
+    QFETCH(bool, interactive);
+    QVERIFY(git(m_repo, {"checkout", "-qb", "topic"}));
+    QVERIFY(git(m_repo, {"commit", "-qam", "topic change"}));
+    QVERIFY(writeFile(m_repo + "/f.txt", "more\n"));
+    QVERIFY(git(m_repo, {"commit", "-qam", "second topic change"}));
+    QVERIFY(git(m_repo, {"checkout", "-q", "main"}));
+    QVERIFY(writeFile(m_repo + "/g.txt", "main change\n"));
+    QVERIFY(git(m_repo, {"add", "g.txt"}));
+    QVERIFY(git(m_repo, {"commit", "-qm", "main change"}));
+    const auto other = m_dir->filePath("other");
+    QVERIFY(git(m_dir->path(), {"clone", "-q", m_repo, other}));
+    const auto main = revParse(m_repo, "main");
+
+    MainWindow window;
+    window.setHeadless(true);
+    window.setAsyncReadsEnabled(true);
+    QVERIFY(window.openRepository(other));
+    QTRY_VERIFY(allReady(window.loadingStateForDiagnostics()));
+    QVERIFY(window.openRepository(m_repo));
+    QTRY_VERIFY(allReady(window.loadingStateForDiagnostics()));
+    auto* graph = window.findChild<CommitGraphView*>();
+    QVERIFY(graph);
+    DialogHandler dialogs;
+    if (interactive) {
+        emit graph->interactiveRebaseRequested("topic", "main");
+        QCOMPARE(dialogs.editors, 0);
+        QTRY_COMPARE(dialogs.editors, 1);
+        QTRY_COMPARE(revParse(m_repo, "topic~2"), main);
+    } else {
+        emit graph->rebaseRequested("topic", "main");
+        QVERIFY(graph->busy());
+    }
+    window.tabsForDiagnostics("activate", {"0"});
+    QTRY_COMPARE(revParse(m_repo, "topic~2"), main);
+    QTRY_VERIFY(allReady(window.loadingStateForDiagnostics()));
+    QCOMPARE(window.currentBranchName(), std::string("main"));
+    QCOMPARE(revParse(other, "HEAD"), main);
+    window.tabsForDiagnostics("activate", {"1"});
+    QTRY_COMPARE(window.currentBranchName(), std::string("topic"));
+    QTRY_VERIFY(!graph->busy());
+}
+
+void AsyncReadsTest::linkedWorktreeChangesArriveAfterTheSnapshot() {
+    const auto other = m_dir->filePath("linked");
+    QVERIFY(git(m_repo, {"worktree", "add", "-q", "--detach", other}));
+    QVERIFY(writeFile(other + "/f.txt", "edit\n"));
+    RepoSession session;
+    QVERIFY(session.open(m_repo));
+    QStringList events;
+    connect(&session, &RepoSession::snapshotReady, this, [&] { events << "main"; });
+    connect(&session, &RepoSession::linkedWorktreesReady, this, [&] { events << "linked"; });
+    session.requestSnapshot();
+    QTRY_COMPARE(events, QStringList({"main", "linked"}));
+    const auto previous = session.snapshot();
+    QVERIFY(previous);
+    QCOMPARE(previous->linkedWip.size(), std::size_t{1});
+    QCOMPARE(previous->linkedWip.front().unstaged, 1);
+    QCOMPARE(session.worktreeWip().size(), std::size_t{2});
+
+    QVERIFY(git(other, {"checkout", "--", "f.txt"}));
+    events.clear();
+    session.requestSnapshot();
+    QTRY_COMPARE(events, QStringList({"main", "linked"}));
+    QCOMPARE(session.worktreeWip().size(), std::size_t{1});
+    QVERIFY(session.snapshot()->linkedWip.empty());
+    QCOMPARE(previous->linkedWip.size(), std::size_t{1});
+}
+
+void AsyncReadsTest::binaryContentWaitsForFileView() {
+    const QByteArray bytes("a\0b\0c", 5);
+    QFile file(m_repo + "/f.txt");
+    QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    QCOMPARE(file.write(bytes), bytes.size());
+    file.close();
+    MainWindow window;
+    window.setHeadless(true);
+    window.setAsyncReadsEnabled(true);
+    QVERIFY(window.openRepository(m_repo));
+    auto* diff = window.findChild<DiffView*>();
+    QVERIFY(diff);
+    QTRY_VERIFY(diff->document().diff.binary);
+    QVERIFY(diff->document().contentDeferred);
+    QVERIFY(diff->document().workingContent.empty());
+    QSignalSpy requested(diff, &DiffView::contentRequested);
+    diff->setFileView(true);
+    QTRY_VERIFY(diff->document().hasWorking);
+    QCOMPARE(requested.size(), 1);
+    QCOMPARE(diff->document().workingContent, bytes.toStdString());
+    auto* panel = window.findChild<WorkingTreePanel*>();
+    QVERIFY(panel);
+    emit panel->stageRequested({"f.txt"});
+    QTRY_COMPARE(runGit({"show", ":f.txt"}, m_repo.toStdString()).out, bytes.toStdString());
+}
+
+void AsyncReadsTest::blameAndHistoryFollowTheSelectedFile() {
+    QVERIFY(writeFile(m_repo + "/z.txt", "second path\n"));
+    MainWindow window;
+    window.setHeadless(true);
+    window.setAsyncReadsEnabled(true);
+    QVERIFY(window.openRepository(m_repo));
+    auto* diff = window.findChild<DiffView*>();
+    auto* panel = window.findChild<WorkingTreePanel*>();
+    QVERIFY(diff && panel);
+    QTRY_COMPARE(diff->document().path, QStringLiteral("f.txt"));
+    QSignalSpy requests(diff, &DiffView::blameRequested);
+    window.commandPaletteForDiagnostics("Toggle Blame", true);
+    const auto hasBlame = [diff] {
+        for (auto* pane : diff->findChildren<QTextBrowser*>()) {
+            if (pane->toPlainText().contains("Not committed")) {
+                return true;
+            }
+        }
+        return false;
+    };
+    QTRY_VERIFY(hasBlame());
+    QCOMPARE(requests.size(), 1);
+    diff->setBlameView(false);
+
+    DialogHandler dialogs;
+    const QString history = "File History of the Viewed File";
+    window.commandPaletteForDiagnostics(history, true);
+    QCOMPARE(dialogs.histories, 0);
+    QTRY_COMPARE(dialogs.histories, 1);
+    window.commandPaletteForDiagnostics(history, true);
+    QVERIFY(panel->selectPath("z.txt", false));
+    QTRY_COMPARE(diff->document().path, QStringLiteral("z.txt"));
+    QVERIFY(QThreadPool::globalInstance()->waitForDone(5000));
+    QCoreApplication::processEvents();
+    QCOMPARE(dialogs.histories, 1);
+}
+
 void AsyncReadsTest::anEditMadeOutsideReachesTheOpenDiff() {
     MainWindow window;
     window.setHeadless(true);
@@ -287,11 +525,15 @@ void AsyncReadsTest::anEditMadeOutsideReachesTheOpenDiff() {
     QVERIFY(diff);
     QTRY_VERIFY_WITH_TIMEOUT(diffShows(diff, "dirty"), 5000);
 
+    auto* model = modelOf(window);
+    QVERIFY(model);
+    const auto generation = model->generation();
     // Saved by another program, in place: the watcher sees the content change, the
     // refresh keeps the file chosen and reads its diff again.
     QVERIFY(writeFile(QDir(m_repo).filePath(QStringLiteral("f.txt")),
                       QStringLiteral("edited elsewhere\n")));
     QTRY_VERIFY_WITH_TIMEOUT(diffShows(diff, "edited elsewhere"), 8000);
+    QCOMPARE(model->generation(), generation);
     QCOMPARE(diff->document().path, QStringLiteral("f.txt"));
 }
 
@@ -361,6 +603,38 @@ void AsyncReadsTest::aTabSwitchDoesNotKeepTheOtherTabsFile() {
     window.tabsForDiagnostics(QStringLiteral("activate"), {QStringLiteral("0")});
     QTRY_COMPARE_WITH_TIMEOUT(diff->document().path, QStringLiteral("f.txt"), 5000);
     QVERIFY(diffShows(diff, "dirty"));
+}
+
+void AsyncReadsTest::unchangedGroupsKeepTheirSelection() {
+    WorkingTreePanel panel;
+    FileChange staged;
+    staged.path = "one";
+    staged.staged = true;
+    FileChange unstaged;
+    unstaged.path = "two";
+    panel.setChanges({staged, unstaged});
+    QVERIFY(panel.selectPath("two", false));
+    auto* a = panel.findChild<QTreeView*>("stagedFiles");
+    auto* b = panel.findChild<QTreeView*>("unstagedFiles");
+    QVERIFY(a && b);
+    QSignalSpy stagedResets(a->model(), &QAbstractItemModel::modelReset);
+    QSignalSpy unstagedResets(b->model(), &QAbstractItemModel::modelReset);
+    QSignalSpy selected(&panel, &WorkingTreePanel::fileSelected);
+    panel.setChanges({staged, unstaged});
+    QCOMPARE(stagedResets.size(), 0);
+    QCOMPARE(unstagedResets.size(), 0);
+    QCOMPARE(selected.size(), 1);
+    QCOMPARE(selected.first().at(0).toString(), "two");
+    staged.kind = ChangeKind::Deleted;
+    panel.setChanges({staged, unstaged});
+    QCOMPARE(stagedResets.size(), 1);
+    QCOMPARE(unstagedResets.size(), 0);
+    QVERIFY(b->selectionModel()->isSelected(b->currentIndex()));
+    unstaged.staged = true;
+    panel.setChanges({staged, unstaged});
+    QCOMPARE(selected.last().at(0).toString(), "two");
+    QVERIFY(selected.last().at(1).toBool());
+    QVERIFY(a->selectionModel()->isSelected(a->currentIndex()));
 }
 
 void AsyncReadsTest::stagingMovesTheFileAtOnce() {

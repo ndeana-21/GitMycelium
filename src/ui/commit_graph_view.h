@@ -128,16 +128,14 @@ public:
     QStringList simulateBranchDrop(const QString& source, const QString& target,
                                    const QString& pick = QString());
 
-    /// Called from the handler of `dropOperationsOpened`, which fires just before the list
-    /// is shown, so the text is in place when the list measures itself around it.
+    /// Updates the prediction in the open list and unlocks its branch actions.
     void setDropPreview(const QString& text, bool warns = false);
 
 signals:
     /// The gear at the right end of the column headings: which columns to show.
     void columnsMenuRequested(QPoint globalPos);
     void refDroppedOnRef(gk::RefModel::DraggedRef source, QString targetShortName);
-    /// The window answers with setDropPreview, synchronously, so the list can carry the
-    /// merge-tree prediction before it is measured.
+    /// The window supplies the merge-tree prediction via setDropPreview.
     void dropOperationsOpened(QString source, QString target);
     void refDroppedOnCommit(gk::RefModel::DraggedRef source, QString commitId);
     /// Commits dropped on a local branch's label, newest first: pick them onto it.
@@ -307,7 +305,6 @@ private:
     /// The prediction shown in the open operation list, filled by the window in answer
     /// to `dropOperationsOpened`. Cleared before that signal fires.
     QString m_dropPreview;
-    bool m_dropPreviewWarns = false;
 
     void setDropTarget(const QString& name, const QRect& pill, const QString& hint = QString());
     void startCommitDrag();

@@ -25,12 +25,15 @@
 #include <QMessageBox>
 #include <QPushButton>
 #include <QScrollBar>
+#include <QScopedValueRollback>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSplitter>
+#include <QTextBlock>
 #include <QTextBrowser>
 #include <QTextDocument>
 #include <QTextEdit>
+#include <QTimer>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
@@ -46,6 +49,95 @@ QString preStyle() {
         .arg(theme::monoFontPixelSize())
         .arg(theme::uiFontFamily());
 }
+
+} // namespace
+
+// Keep the full text searchable, but only format lines that the viewport can show.
+class PaneHighlights : public QObject {
+public:
+    explicit PaneHighlights(QTextEdit* pane) : QObject(pane), m_pane(pane) {
+        pane->viewport()->installEventFilter(this);
+    }
+
+    void setText(const QString& text, Language language,
+                 std::vector<QVector<QPair<int, int>>> emphasis = {}) {
+        m_pane->setPlainText(text);
+        reset(language, std::move(emphasis));
+    }
+
+    void reset(Language language, std::vector<QVector<QPair<int, int>>> emphasis) {
+        m_language = language;
+        m_emphasis = std::move(emphasis);
+        invalidateFrom(0);
+    }
+
+    void invalidateFrom(int block) {
+        if (block < static_cast<int>(m_states.size())) {
+            m_states.resize(block);
+        }
+        m_first = -1;
+        m_pane->setExtraSelections({});
+        m_pane->viewport()->update();
+    }
+
+protected:
+    bool eventFilter(QObject*, QEvent* event) override {
+        if (event->type() != QEvent::Paint) {
+            return false;
+        }
+        const int first = m_pane->cursorForPosition(QPoint(0, 0)).blockNumber();
+        const int last = m_pane->cursorForPosition(QPoint(0, m_pane->viewport()->height())).blockNumber();
+        if (first == m_first && last == m_last) {
+            return false;
+        }
+        m_first = first;
+        m_last = last;
+        QList<QTextEdit::ExtraSelection> spans;
+        const int start = std::min(first, static_cast<int>(m_states.size()));
+        HighlightState state = start ? m_states[start - 1] : HighlightState{};
+        QTextBlock block = m_pane->document()->findBlockByNumber(start);
+        for (int i = start; i <= last && block.isValid(); ++i, block = block.next()) {
+            const auto select = [&](int begin, int length) -> QTextCharFormat& {
+                auto& span = spans.emplaceBack();
+                span.cursor = QTextCursor(block);
+                span.cursor.setPosition(block.position() + begin);
+                span.cursor.setPosition(block.position() + begin + length, QTextCursor::KeepAnchor);
+                return span.format;
+            };
+            // Cards already contain coloured HTML and clickable choices.
+            if (block.userState() != 1) {
+                const auto runs = highlightLine(block.text(), m_language, state);
+                if (i >= first) {
+                    for (const auto& run : runs) {
+                        select(run.begin, run.length).setForeground(run.colour);
+                    }
+                    if (i < static_cast<int>(m_emphasis.size())) {
+                        for (const auto& [begin, length] : m_emphasis[i]) {
+                            if (begin + length < block.length()) {
+                                select(begin, length).setBackground(theme::changedWordBg());
+                            }
+                        }
+                    }
+                }
+            }
+            if (i == static_cast<int>(m_states.size())) {
+                m_states.push_back(state);
+            }
+        }
+        m_pane->setExtraSelections(spans);
+        return false;
+    }
+
+private:
+    QTextEdit* m_pane;
+    Language m_language = Language::None;
+    std::vector<QVector<QPair<int, int>>> m_emphasis;
+    std::vector<HighlightState> m_states;
+    int m_first = -1;
+    int m_last = -1;
+};
+
+namespace {
 
 QTextEdit* makePane(QGroupBox* box, QWidget* parent) {
     auto* edit = new QTextEdit(parent);
@@ -208,8 +300,17 @@ void ConflictView::setSession(RepoSession* session) {
     if (m_session == session) {
         return;
     }
+    ++m_loadToken;
     m_session = session;
-    reload();
+    m_conflicts.clear();
+    m_fileList->clear();
+    m_resolvedPaths.clear();
+    m_resolvedList->clear();
+    clearEntry();
+    setEnabled(m_finishing != m_session);
+    if (!m_asyncReads) {
+        reload();
+    }
 }
 
 ConflictView::ConflictView(RepoSession* session, QWidget* parent)
@@ -276,6 +377,10 @@ ConflictView::ConflictView(RepoSession* session, QWidget* parent)
     auto* resultBox = new QGroupBox(QStringLiteral("Result — pick a side for each conflict, "
                                                    "then save"), this);
     m_result = new QTextBrowser(resultBox);
+    m_oursHighlights = new PaneHighlights(m_ours);
+    m_baseHighlights = new PaneHighlights(m_base);
+    m_theirsHighlights = new PaneHighlights(m_theirs);
+    m_resultHighlights = new PaneHighlights(m_result);
     m_result->setOpenLinks(false);
     m_result->setOpenExternalLinks(false);
     m_result->setLineWrapMode(QTextEdit::NoWrap);
@@ -509,7 +614,17 @@ ConflictView::ConflictView(RepoSession* session, QWidget* parent)
 void ConflictView::refreshTheme() {
     m_regionLabel->setStyleSheet(QStringLiteral("color:%1").arg(theme::textDim().name()));
     if (m_current >= 0) {
-        showEntry(m_current);
+        for (QTextEdit* pane : {m_ours, m_base, m_theirs, static_cast<QTextEdit*>(m_result), m_resultEdit}) {
+            pane->setFont(theme::monoFont());
+        }
+        m_oursHighlights->invalidateFrom(0);
+        m_baseHighlights->invalidateFrom(0);
+        m_theirsHighlights->invalidateFrom(0);
+        if (m_binary) {
+            updateResultMode();
+        } else {
+            refreshResult();
+        }
     }
 }
 
@@ -521,7 +636,8 @@ void ConflictView::reloadResolved() {
     const RepoInfo info = m_session->info();
     if (info.operation != RepoOperation::None || m_session->squashInProgress() ||
         !m_conflicts.empty()) {
-        m_resolvedPaths = m_session->resolvedConflictPaths();
+        const auto snapshot = m_session->snapshot();
+        m_resolvedPaths = snapshot ? snapshot->resolvedConflicts : m_session->resolvedConflictPaths();
     }
     for (const QString& path : m_resolvedPaths) {
         auto* item = new QTreeWidgetItem(m_resolvedList, {path});
@@ -536,9 +652,8 @@ bool ConflictView::markConflicted(const QString& path, QString* errorOut) {
     if (!m_session->markConflicted(path, errorOut)) {
         return false;
     }
-    emit repositoryChanged();
-    reload();
-    selectFile(path);
+    m_path = path;
+    refreshAfterWrite();
     return true;
 }
 
@@ -561,8 +676,25 @@ void ConflictView::onResolvedContextMenu(const QPoint& pos) {
     setStatus(QStringLiteral("%1 is conflicted again — the file on disk is unchanged.").arg(path));
 }
 
+void ConflictView::refreshAfterWrite() {
+    // MainWindow's snapshot will reload the index. Retire the old actions in the meantime.
+    if (m_asyncReads) {
+        ++m_loadToken;
+        setEnabled(false);
+    }
+    emit repositoryChanged();
+    if (!m_asyncReads) {
+        reload();
+    }
+}
+
 void ConflictView::reload() {
-    m_conflicts = m_session->conflicts();
+    if (m_finishing == m_session) {
+        return;
+    }
+    ++m_loadToken;
+    const auto snapshot = m_session->snapshot();
+    m_conflicts = snapshot ? snapshot->conflicts : m_session->conflicts();
     m_fileList->clear();
     m_current = -1;
 
@@ -604,23 +736,35 @@ void ConflictView::reload() {
     }
 
     if (!m_conflicts.empty()) {
-        m_fileList->setCurrentItem(m_fileList->topLevelItem(0));
+        if (!selectFile(m_path)) {
+            m_fileList->setCurrentItem(m_fileList->topLevelItem(0));
+        }
     } else {
-        m_current = -1;
-        m_document = ConflictDocument{};
-        resetRegionChoices();
-        m_currentRegion = -1;
-        m_path.clear();
-        m_deleteModify = false;
-        m_deleteModifyPanel->setVisible(false);
-        m_ours->clear();
-        m_base->clear();
-        m_theirs->clear();
-        m_result->clear();
-        m_resultEdit->clear();
+        clearEntry();
     }
     reloadResolved();
     updateButtonState();
+}
+
+void ConflictView::clearEntry() {
+    setEnabled(true);
+    m_loadedEntry = {};
+    m_current = -1;
+    m_document = {};
+    resetRegionChoices();
+    m_cards.clear();
+    m_currentRegion = -1;
+    m_path.clear();
+    m_workdirMarked.clear();
+    m_workdirReady = false;
+    m_binary = m_deleteModify = m_manualMode = false;
+    m_rerereApplied = m_rerereRemembered = false;
+    m_deleteModifyPanel->hide();
+    for (auto* pane : {m_oursHighlights, m_baseHighlights, m_theirsHighlights, m_resultHighlights}) {
+        pane->setText({}, Language::None);
+    }
+    m_resultEdit->clear();
+    setStatus({});
 }
 
 void ConflictView::onFileSelected() {
@@ -638,133 +782,140 @@ void ConflictView::onFileSelected() {
     }
 }
 
-void ConflictView::setPaneText(QTextEdit* pane, const QString& text,
-                               const std::vector<QVector<QPair<int, int>>>& emphasis,
-                               const QString& emphasisBackground) {
-    const Language language = languageForPath(m_path);
-    const std::vector<QString> lines = splitLines(text);
-
-    HighlightState state;
-    QString html = QStringLiteral("<pre style=\"%1\">").arg(preStyle());
-    for (std::size_t i = 0; i < lines.size(); ++i) {
-        const QVector<QPair<int, int>> ranges =
-            i < emphasis.size() ? emphasis[i] : QVector<QPair<int, int>>{};
-        html += renderHighlightedLine(lines[i], language, state, ranges, emphasisBackground) +
-                QLatin1Char('\n');
-    }
-    html += QStringLiteral("</pre>");
-    pane->setHtml(html);
-}
-
 void ConflictView::showEntry(int index) {
     if (index < 0 || index >= static_cast<int>(m_conflicts.size())) {
         return;
     }
-    m_current = index;
-    const ConflictEntry& entry = m_conflicts[static_cast<std::size_t>(index)];
-    m_path = QString::fromStdString(entry.path);
-
-    const auto stageText = [this](const Oid& oid, const char* side) {
-        if (oid.empty()) {
-            return absentNotice(side);
-        }
-        return m_session->conflictFileContent(QString::fromStdString(oid));
-    };
-
-    bool textAvailable = false;
-    const QString marked = m_session->conflictMarkedContent(m_path, &textAvailable);
-    m_binary = !textAvailable;
-    // A delete/modify conflict: one side removed the file, so the "keep that side"
-    // answer is a deletion, not an empty file. The editor says so explicitly.
-    m_deleteModify = entry.kind == ConflictKind::DeletedByUs ||
-                     entry.kind == ConflictKind::DeletedByThem;
-    showDeleteModifyQuestion(entry);
-    m_document = (textAvailable && !marked.isEmpty())
-                     ? parseConflictDocument(marked.toStdString())
-                     : ConflictDocument{};
-    resetRegionChoices();
-    m_currentRegion = m_document.regions.empty() ? -1 : 0;
-    m_manualMode = false;
-    if (m_manualButton->isChecked()) {
-        const QSignalBlocker block(m_manualButton);
-        m_manualButton->setChecked(false);
-    }
-
-    if (m_binary) {
-        m_ours->setPlainText(binarySideNotice(entry.ours, "ours"));
-        m_base->setPlainText(binarySideNotice(entry.ancestor, "base"));
-        m_theirs->setPlainText(binarySideNotice(entry.theirs, "theirs"));
+    const ConflictEntry entry = m_conflicts[index];
+    const QString path = QString::fromStdString(entry.path);
+    const bool preserve = entry == m_loadedEntry;
+    const quint64 token = ++m_loadToken;
+    if (preserve) {
+        // The index stages still match. Only actions that depend on the disk
+        // copy must wait for the background read.
+        m_current = index;
+        m_workdirReady = m_rerereApplied = m_rerereRemembered = false;
     } else {
-        const QString oursText = stageText(entry.ours, "ours");
-        const QString baseText = stageText(entry.ancestor, "base");
-        const QString theirsText = stageText(entry.theirs, "theirs");
-
-        // Word emphasis needs the base to compare against, and both sides to
-        // compare; a side absent from the index (a deletion) has nothing to
-        // underline.
-        const bool canEmphasise =
-            !entry.ancestor.empty() && !entry.ours.empty() && !entry.theirs.empty();
-        const auto oursEmphasis =
-            canEmphasise ? emphasisAgainstReference(splitLines(oursText), splitLines(baseText))
-                         : std::vector<QVector<QPair<int, int>>>{};
-        const auto theirsEmphasis =
-            canEmphasise ? emphasisAgainstReference(splitLines(theirsText), splitLines(baseText))
-                         : std::vector<QVector<QPair<int, int>>>{};
-        const QString changed = theme::changedWordBg().name();
-        setPaneText(m_ours, oursText, oursEmphasis, changed);
-        setPaneText(m_base, baseText);
-        setPaneText(m_theirs, theirsText, theirsEmphasis, changed);
+        m_current = -1;
+        setEnabled(false);
+        setStatus(QStringLiteral("Reading %1…").arg(path));
     }
-
-    // The file on disk is what a manual edit starts from, and the fallback when the
-    // stages hold no text.
-    const QString workDir = QString::fromStdString(m_session->info().workDir);
-    QFile file(QDir(workDir).filePath(m_path));
-    m_workdirMarked =
-        file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()) : QString();
-
-    // rerere answers two questions about this file. `status` lists the conflicts
-    // it is tracking (it has a preimage to forget); `remaining` lists those it has
-    // NOT resolved from memory. A conflicted file that is in neither — with no
-    // markers left on disk — is one rerere already applied and nobody staged.
-    const bool rerereOn = m_session->rerereEnabled();
-    const QStringList tracked = rerereOn ? m_session->rerereTrackedPaths() : QStringList{};
-    const QStringList remaining = rerereOn ? m_session->rerereRemainingPaths() : QStringList{};
-    m_rerereRemembered = rerereOn && tracked.contains(m_path);
-    m_rerereApplied = rerereOn && !m_rerereRemembered && !remaining.contains(m_path) &&
-                      !hasConflictMarkers(m_workdirMarked.toStdString());
-
-    if (!m_binary && m_document.regions.empty()) {
-        // A file that no longer carries markers: no cards to offer, so the editor
-        // is the only way in.
-        if (m_workdirMarked.isEmpty()) {
-            m_resultEdit->setPlainText(stageText(entry.ours, "ours"));
-        } else {
-            m_resultEdit->setPlainText(m_workdirMarked);
+    struct Loaded {
+        ConflictDocument document;
+        QString ours, base, theirs, disk;
+        std::vector<QVector<QPair<int, int>>> oursEmphasis, theirsEmphasis;
+        bool binary = false;
+        bool remembered = false;
+        bool applied = false;
+        bool workdirReady = false;
+    };
+    const auto read = [entry, path, preserve](RepoSession& session) {
+        Loaded data;
+        QFile file(QDir(QString::fromStdString(session.paths().workDir)).filePath(path));
+        if (file.open(QIODevice::ReadOnly)) {
+            const auto bytes = file.readAll();
+            data.disk = QString::fromUtf8(bytes);
+            data.workdirReady = !bytes.isEmpty() && !hasConflictMarkers(bytes.toStdString());
         }
-    } else if (!m_binary) {
-        m_resultEdit->setPlainText(assembledText());
-        refreshResult();
-    }
-    updateResultMode();
-    updateButtonState();
+        if (session.rerereEnabled()) {
+            data.remembered = session.rerereTrackedPaths().contains(path);
+            data.applied = !data.remembered && !session.rerereRemainingPaths().contains(path) &&
+                           (data.disk.isEmpty() || data.workdirReady);
+        }
+        if (preserve) {
+            return data;
+        }
+        ConflictStages stages;
+        bool available = false;
+        const QString marked = session.conflictMarkedContent(path, &available, &stages);
+        data.binary = !available;
+        const auto side = [&](const Oid& oid, const std::string& bytes, const char* name) {
+            if (oid.empty()) {
+                return absentNotice(name);
+            }
+            if (data.binary) {
+                return QStringLiteral("— binary, %1 bytes —")
+                    .arg(session.blobSize(QString::fromStdString(oid)));
+            }
+            return QString::fromStdString(bytes);
+        };
+        data.ours = side(entry.ours, stages.ours, "ours");
+        data.base = side(entry.ancestor, stages.base, "base");
+        data.theirs = side(entry.theirs, stages.theirs, "theirs");
+        if (available) {
+            data.document = parseConflictDocument(marked.toStdString());
+            if (!entry.ancestor.empty() && !entry.ours.empty() && !entry.theirs.empty()) {
+                const auto base = splitLines(data.base);
+                data.oursEmphasis = emphasisAgainstReference(splitLines(data.ours), base);
+                data.theirsEmphasis = emphasisAgainstReference(splitLines(data.theirs), base);
+            }
+        }
+        return data;
+    };
+    const auto apply = [this, token, index, entry, path, preserve](Loaded data) {
+        if (token != m_loadToken) {
+            return;
+        }
+        m_current = index;
+        m_path = path;
+        m_workdirMarked = std::move(data.disk);
+        m_workdirReady = data.workdirReady;
+        m_rerereRemembered = data.remembered;
+        m_rerereApplied = data.applied;
+        setEnabled(true);
+        if (preserve) {
+            updateButtonState();
+            return;
+        }
+        m_loadedEntry = entry;
+        m_binary = data.binary;
+        m_deleteModify = entry.kind == ConflictKind::DeletedByUs ||
+                         entry.kind == ConflictKind::DeletedByThem;
+        showDeleteModifyQuestion(entry);
+        m_document = std::move(data.document);
+        resetRegionChoices();
+        m_currentRegion = m_document.regions.empty() ? -1 : 0;
+        m_manualMode = false;
+        {
+            const QSignalBlocker block(m_manualButton);
+            m_manualButton->setChecked(false);
+        }
+        const Language language = m_binary ? Language::None : languageForPath(m_path);
+        m_oursHighlights->setText(data.ours, language, std::move(data.oursEmphasis));
+        m_baseHighlights->setText(data.base, language);
+        m_theirsHighlights->setText(data.theirs, language, std::move(data.theirsEmphasis));
+        if (!m_binary && m_document.regions.empty()) {
+            m_resultEdit->setPlainText(m_workdirMarked.isEmpty() ? data.ours : m_workdirMarked);
+        } else if (!m_binary) {
+            refreshResult();
+        }
+        updateResultMode();
+        updateButtonState();
 
-    const QString kindLabel = QString::fromUtf8(toString(entry.kind));
-    QString note = m_binary
-                       ? QStringLiteral("%1 (%2) is binary — keep one whole side.").arg(m_path, kindLabel)
-                       : QStringLiteral("Editing %1 (%2) — pick a side for each conflict, then save.")
-                             .arg(m_path, kindLabel);
-    if (m_rerereApplied) {
-        note = QStringLiteral("%1 — rerere applied a remembered resolution; stage it.").arg(m_path);
-    } else if (m_rerereRemembered) {
-        note = QStringLiteral("%1 — rerere remembers a resolution for this file.").arg(m_path);
+        const QString kindLabel = QString::fromUtf8(toString(entry.kind));
+        QString note = m_binary
+                           ? QStringLiteral("%1 (%2) is binary — keep one whole side.").arg(m_path, kindLabel)
+                           : QStringLiteral("Editing %1 (%2) — pick a side for each conflict, then save.")
+                                 .arg(m_path, kindLabel);
+        if (m_rerereApplied) {
+            note = QStringLiteral("%1 — rerere applied a remembered resolution; stage it.").arg(m_path);
+        } else if (m_rerereRemembered) {
+            note = QStringLiteral("%1 — rerere remembers a resolution for this file.").arg(m_path);
+        }
+        setStatus(note);
+    };
+    if (m_asyncReads) {
+        m_session->readAsync<Loaded>(this, read, apply);
+    } else {
+        apply(read(*m_session));
     }
-    setStatus(note);
 }
 
 void ConflictView::updateResultMode() {
     const bool hasRegions = !m_document.regions.empty();
     if (m_binary) {
+        m_cards.clear();
+        m_resultHighlights->reset(Language::None, {});
         m_manualMode = false;
         if (m_manualButton->isChecked()) {
             const QSignalBlocker block(m_manualButton);
@@ -855,20 +1006,19 @@ void ConflictView::resetRegionChoices() {
     }
 }
 
-QString ConflictView::renderCards() const {
-    const Language language = languageForPath(m_path);
-    HighlightState state;
-    QString html;
-    for (const ConflictPiece& piece : m_document.pieces) {
-        if (!piece.isRegion) {
-            for (const std::string& line : piece.lines) {
-                html += renderHighlightedLine(lineBody(line), language, state) + QLatin1Char('\n');
-            }
-            continue;
-        }
-        html += regionHtml(piece.region, m_document.regions[piece.region]);
+void ConflictView::insertCard(QTextCursor& cursor, int region) {
+    const int start = cursor.selectionStart();
+    cursor.setKeepPositionOnInsert(false);
+    cursor.insertHtml(regionHtml(region, m_document.regions[region]));
+    QTextCursor range = cursor;
+    range.setPosition(start);
+    range.setPosition(cursor.position(), QTextCursor::KeepAnchor);
+    range.setKeepPositionOnInsert(true);
+    m_cards[region] = range;
+    for (QTextBlock block = m_result->document()->findBlock(start);
+         block.isValid() && block.position() <= cursor.position(); block = block.next()) {
+        block.setUserState(1);
     }
-    return html;
 }
 
 QString ConflictView::regionHtml(std::size_t index, const ConflictRegion& region) const {
@@ -937,24 +1087,89 @@ QString ConflictView::chipHtml(std::size_t index, int choice, const QString& lab
         .arg(fg, bg, active ? QStringLiteral("✓ ") : QString(), label.toHtmlEscaped());
 }
 
-void ConflictView::refreshResult() {
+void ConflictView::refreshResult(int changedRegion) {
     if (m_manualMode || !m_result) {
         updateRegionLabel();
         return;
     }
-    const int keep = m_currentRegion;
-    m_result->setHtml(renderCards());
+    if (changedRegion >= 0 && changedRegion < static_cast<int>(m_cards.size())) {
+        const QScopedValueRollback<bool> syncing(m_syncing, true);
+        QTextCursor cursor = m_cards[changedRegion];
+        const int block = m_result->document()->findBlock(cursor.selectionStart()).blockNumber();
+        insertCard(cursor, changedRegion);
+        m_resultHighlights->invalidateFrom(block);
+        updateRegionLabel();
+        return;
+    } else {
+        m_cards.clear();
+        m_cards.resize(m_document.regions.size());
+        m_result->clear();
+        QTextCursor cursor(m_result->document());
+        cursor.beginEditBlock();
+        for (const ConflictPiece& piece : m_document.pieces) {
+            if (piece.isRegion) {
+                insertCard(cursor, static_cast<int>(piece.region));
+                cursor.insertBlock(QTextBlockFormat(), QTextCharFormat());
+            } else {
+                QString context;
+                for (const auto& line : piece.lines) {
+                    context += lineBody(line) + QLatin1Char('\n');
+                }
+                cursor.insertText(context);
+            }
+        }
+        cursor.endEditBlock();
+    }
+    m_resultHighlights->reset(languageForPath(m_path), {});
     updateRegionLabel();
-    if (keep >= 0) {
-        scrollToRegion(keep);
+    if (m_result->isVisible()) {
+        scrollToRegion(m_currentRegion);
+    } else {
+        QTimer::singleShot(0, this, [this] { scrollToRegion(m_currentRegion); });
     }
 }
 
 void ConflictView::scrollToRegion(int index) {
-    if (!m_result || index < 0) {
+    if (index < 0 || index >= static_cast<int>(m_cards.size())) {
         return;
     }
-    m_result->scrollToAnchor(QStringLiteral("region-%1").arg(index));
+    // A card adds rows of its own. Scroll to the source lines directly while
+    // QTextEdit is still estimating the total height of a large document.
+    const QScopedValueRollback<bool> syncing(m_syncing, true);
+    auto reveal = [](QTextEdit* pane, const QTextCursor& cursor) {
+        auto* bar = pane->verticalScrollBar();
+        bar->setValue(bar->value() + pane->cursorRect(cursor).top() - pane->viewport()->height() / 4);
+    };
+    QTextCursor cursor = m_cards[index];
+    cursor.setPosition(cursor.selectionStart());
+    m_result->setTextCursor(cursor);
+    reveal(m_result, cursor);
+    if (!m_syncScroll->isChecked()) {
+        return;
+    }
+    int ours = 0, base = 0, theirs = 0;
+    for (const ConflictPiece& piece : m_document.pieces) {
+        if (!piece.isRegion) {
+            const int count = static_cast<int>(piece.lines.size());
+            ours += count;
+            base += count;
+            theirs += count;
+        } else if (piece.region == static_cast<std::size_t>(index)) {
+            break;
+        } else {
+            const auto& region = m_document.regions[piece.region];
+            ours += static_cast<int>(region.ours.size());
+            base += static_cast<int>(region.base.size());
+            theirs += static_cast<int>(region.theirs.size());
+        }
+    }
+    auto revealLine = [&](QTextEdit* pane, int line) {
+        const int last = pane->document()->blockCount() - 1;
+        reveal(pane, QTextCursor(pane->document()->findBlockByNumber(std::min(line, last))));
+    };
+    revealLine(m_ours, ours);
+    revealLine(m_base, base);
+    revealLine(m_theirs, theirs);
 }
 
 void ConflictView::applyChoice(int region, int choice) {
@@ -966,7 +1181,7 @@ void ConflictView::applyChoice(int region, int choice) {
     }
     m_choices[static_cast<std::size_t>(region)] = choice;
     m_currentRegion = region;
-    refreshResult();
+    refreshResult(region);
     updateButtonState();
     setStatus(choice == RegionUnanswered
                   ? QStringLiteral("Region %1 cleared.").arg(region + 1)
@@ -1025,7 +1240,7 @@ bool ConflictView::setRegionLine(int region, const QString& side, int line, bool
     m_choices[static_cast<std::size_t>(region)] =
         mask.anyTaken() ? RegionLines : RegionUnanswered;
     m_currentRegion = region;
-    refreshResult();
+    refreshResult(region);
     updateButtonState();
     setStatus(QStringLiteral("Region %1: %2 line(s) taken.")
                   .arg(region + 1)
@@ -1047,7 +1262,7 @@ bool ConflictView::takeAllRegionLines(int region, const QString& side, bool take
     m_choices[static_cast<std::size_t>(region)] =
         mask.anyTaken() ? RegionLines : RegionUnanswered;
     m_currentRegion = region;
-    refreshResult();
+    refreshResult(region);
     updateButtonState();
     setStatus(QStringLiteral("Region %1: %2 lines %3.")
                   .arg(region + 1)
@@ -1061,7 +1276,7 @@ bool ConflictView::setRegionLineOrder(int region, bool oursFirst) {
         return false;
     }
     m_lineTake[static_cast<std::size_t>(region)].oursFirst = oursFirst;
-    refreshResult();
+    refreshResult(region);
     return true;
 }
 
@@ -1144,17 +1359,8 @@ bool ConflictView::keepSide(const QString& side, QString* errorOut) {
     if (!m_session->keepConflictSide(m_path, which, errorOut)) {
         return false;
     }
-    emit repositoryChanged();
-    reload();
+    refreshAfterWrite();
     return true;
-}
-
-QString ConflictView::binarySideNotice(const Oid& oid, const char* side) const {
-    if (oid.empty()) {
-        return absentNotice(side);
-    }
-    const long long bytes = m_session->blobSize(QString::fromStdString(oid));
-    return QStringLiteral("— binary, %1 bytes —").arg(bytes);
 }
 
 void ConflictView::onSmartMerge() {
@@ -1227,8 +1433,7 @@ void ConflictView::onStageWorkingTree() {
         setStatus(error);
         return;
     }
-    emit repositoryChanged();
-    reload();
+    refreshAfterWrite();
     setStatus(QStringLiteral("Staged the working-tree file for %1.").arg(staged));
 }
 
@@ -1385,7 +1590,7 @@ void ConflictView::goToNextRegion() {
     }
     const int count = static_cast<int>(m_document.regions.size());
     m_currentRegion = m_currentRegion < 0 ? 0 : (m_currentRegion + 1) % count;
-    refreshResult();
+    scrollToRegion(m_currentRegion);
     updateButtonState();
     setStatus(QStringLiteral("Conflict %1/%2.").arg(m_currentRegion + 1).arg(count));
 }
@@ -1396,7 +1601,7 @@ void ConflictView::goToPreviousRegion() {
     }
     const int count = static_cast<int>(m_document.regions.size());
     m_currentRegion = m_currentRegion < 0 ? count - 1 : (m_currentRegion - 1 + count) % count;
-    refreshResult();
+    scrollToRegion(m_currentRegion);
     updateButtonState();
     setStatus(QStringLiteral("Conflict %1/%2.").arg(m_currentRegion + 1).arg(count));
 }
@@ -1494,8 +1699,7 @@ bool ConflictView::resolveDeleteModify(const QString& answer, QString* errorOut)
     // keepSide reloads on its own; the other two leave the list as it was, and a
     // settled file must not stay on it.
     if (answer == QLatin1String("disk") || answer == QLatin1String("delete")) {
-        emit repositoryChanged();
-        reload();
+        refreshAfterWrite();
     }
     return true;
 }
@@ -1565,8 +1769,7 @@ void ConflictView::onSaveClicked() {
         return;
     }
     const QString saved = m_path;
-    emit repositoryChanged();
-    reload();
+    refreshAfterWrite();
     setStatus(m_conflicts.empty()
                    ? QStringLiteral("All conflicts resolved — complete the merge.")
                    : QStringLiteral("Saved %1.").arg(saved));
@@ -1658,41 +1861,7 @@ void ConflictView::completeMerge() {
         return;
     }
 
-    const bool rebasing = m_session->rebaseInProgress();
-    QString error;
-
-    if (m_session->squashInProgress()) {
-        // A squash ends as an ordinary single-parent commit: there is no MERGE_HEAD
-        // to read and no second parent to name. git removes SQUASH_MSG on its own
-        // commit; commitSquash removes it for us.
-        if (!m_session->commitSquash(QString(), nullptr, &error)) {
-            QMessageBox::warning(this, QStringLiteral("Cannot finish the squash"), error);
-            return;
-        }
-        emit mergeCompleted();
-        return;
-    }
-
-    if (rebasing) {
-        RebaseResult result;
-        if (!m_session->rebaseContinue(&result, &error)) {
-            QMessageBox::warning(this, QStringLiteral("Cannot continue the rebase"), error);
-            return;
-        }
-        if (result.status == RebaseStatus::Conflicted) {
-            reload();
-            setStatus(QStringLiteral("Another commit conflicts — resolve it and continue again."));
-            return;
-        }
-        emit mergeCompleted();
-        return;
-    }
-
-    if (!m_session->commitMerge(QStringLiteral("Merge completed in GitMycelium"), &error)) {
-        QMessageBox::warning(this, QStringLiteral("Cannot complete the merge"), error);
-        return;
-    }
-    emit mergeCompleted();
+    finishOperation(false);
 }
 
 void ConflictView::abortMerge() {
@@ -1707,13 +1876,68 @@ void ConflictView::abortMerge() {
         return;
     }
 
-    QString error;
-    const bool ok = rebasing ? m_session->rebaseAbort(&error) : m_session->abortMerge(&error);
-    if (!ok) {
-        QMessageBox::warning(this, QStringLiteral("Cannot abort"), error);
+    finishOperation(true);
+}
+
+void ConflictView::finishOperation(bool abort) {
+    if (m_finishing == m_session) {
         return;
     }
-    emit mergeAborted();
+    struct Result {
+        QString failure;
+        QString error;
+        bool conflicted = false;
+    };
+    const auto work = [abort](RepoSession& session) {
+        Result result;
+        if (abort) {
+            const bool ok = session.rebaseInProgress() ? session.rebaseAbort(&result.error)
+                                                       : session.abortMerge(&result.error);
+            if (!ok) {
+                result.failure = QStringLiteral("Cannot abort");
+            }
+        } else if (session.squashInProgress()) {
+            if (!session.commitSquash(QString(), nullptr, &result.error)) {
+                result.failure = QStringLiteral("Cannot finish the squash");
+            }
+        } else if (session.rebaseInProgress()) {
+            RebaseResult replay;
+            if (!session.rebaseContinue(&replay, &result.error)) {
+                result.failure = QStringLiteral("Cannot continue the rebase");
+            }
+            result.conflicted = replay.status == RebaseStatus::Conflicted;
+        } else if (!session.commitMerge(QStringLiteral("Merge completed in GitMycelium"), &result.error)) {
+            result.failure = QStringLiteral("Cannot complete the merge");
+        }
+        return result;
+    };
+    const auto done = [this, abort, session = QPointer<RepoSession>(m_session)](const Result& result) {
+        if (session == m_finishing) {
+            m_finishing.clear();
+        }
+        if (!session || session != m_session) {
+            return;
+        }
+        setEnabled(true);
+        if (!result.failure.isEmpty()) {
+            QMessageBox::warning(this, result.failure, result.error);
+        } else if (result.conflicted) {
+            refreshAfterWrite();
+            setStatus(QStringLiteral("Another commit conflicts — resolve it and continue again."));
+        } else if (abort) {
+            emit mergeAborted();
+        } else {
+            emit mergeCompleted();
+        }
+    };
+    if (m_asyncReads) {
+        ++m_loadToken;
+        m_finishing = m_session;
+        setEnabled(false);
+        m_session->readAsync<Result>(this, work, done);
+    } else {
+        done(work(*m_session));
+    }
 }
 
 bool ConflictView::stageRecordedResolution(QString* errorOut) {
@@ -1747,8 +1971,7 @@ void ConflictView::onRerereClicked() {
             QMessageBox::warning(this, QStringLiteral("Cannot stage the resolution"), error);
             return;
         }
-        emit repositoryChanged();
-        reload();
+        refreshAfterWrite();
         setStatus(QStringLiteral("Staged the resolution rerere remembered."));
         return;
     }
@@ -1792,13 +2015,13 @@ void ConflictView::onFileContextMenu(const QPoint& pos) {
             QMessageBox::warning(this, QStringLiteral("Cannot mark as resolved"), error);
             return;
         }
-        reload();
+        refreshAfterWrite();
         setStatus(QStringLiteral("Marked %1 resolved.").arg(path));
     } else if (chosen == markAll) {
         QStringList skipped;
         QString error;
         markAllResolved(&skipped, &error);
-        reload();
+        refreshAfterWrite();
         if (skipped.isEmpty()) {
             setStatus(QStringLiteral("Marked every conflicted file resolved."));
         } else {
@@ -1812,7 +2035,7 @@ void ConflictView::onFileContextMenu(const QPoint& pos) {
             QMessageBox::warning(this, QStringLiteral("Cannot forget the resolution"), error);
             return;
         }
-        reload();
+        refreshAfterWrite();
         setStatus(QStringLiteral("Forgot the recorded resolution for %1.").arg(path));
     }
 }
@@ -1850,9 +2073,7 @@ void ConflictView::updateButtonState() {
         m_externalButton->setEnabled(hasFile);
     }
     if (m_stageWorkdirButton) {
-        const bool workdirReady = hasFile && !m_workdirMarked.isEmpty() &&
-                                  !hasConflictMarkers(m_workdirMarked.toStdString());
-        m_stageWorkdirButton->setEnabled(workdirReady);
+        m_stageWorkdirButton->setEnabled(hasFile && m_workdirReady);
     }
 
     if (m_rerereButton) {

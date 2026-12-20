@@ -163,6 +163,10 @@ void CommitGraphView::setModel(QAbstractItemModel* model) {
         return;
     }
     if (QAbstractItemModel* previous = this->model()) {
+        if (!m_panel->isHidden()) {
+            m_panel->dismiss(QStringLiteral("repository changed"));
+            finishFlight(true);
+        }
         disconnect(previous, nullptr, this, nullptr);
     }
     QTreeView::setModel(model);
@@ -635,25 +639,22 @@ void CommitGraphView::beginFlight(const RefModel::DraggedRef& source, const QStr
     m_vacatedPill = QRect();
     m_flight.lift(source.shortName, homeOf(source.shortName, fallback), anchor);
 
-    // The prediction is asked for just before the list is shown and answered
-    // synchronously: the window owns git access, this view does not, and the answer has to
-    // be in place before the list measures itself around it.
     m_dropPreview.clear();
-    m_dropPreviewWarns = false;
-    emit dropOperationsOpened(source.shortName, target);
-
     // The list opens to the right of the badge, itself to the right of the branch it was
     // dropped on. A child of the viewport: a popup here is closed by the mouse release
     // that ended the drag, before anyone can read it.
     m_panel->present(source.shortName, target, listTopLeft(anchor, badgeWidth), viewport()->rect(),
-                     m_dropPreview, m_dropPreviewWarns);
+                     true);
+    emit dropOperationsOpened(source.shortName, target);
     m_flightTimer->start();
     viewport()->update();
 }
 
 void CommitGraphView::setDropPreview(const QString& text, bool warns) {
     m_dropPreview = text;
-    m_dropPreviewWarns = warns;
+    if (!m_panel->isHidden()) {
+        m_panel->setPreview(text, warns, viewport()->rect());
+    }
 }
 
 void CommitGraphView::finishFlight(bool immediately) {

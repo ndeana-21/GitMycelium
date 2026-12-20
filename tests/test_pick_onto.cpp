@@ -12,7 +12,7 @@
 #include "ui/ref_pill_layout.h"
 #include "ui/ref_tree_view.h"
 
-#include <QDragMoveEvent>
+#include "drag_move.h"
 #include <QDropEvent>
 #include <QFile>
 #include <QMimeData>
@@ -198,14 +198,13 @@ void PickOntoTest::dragOntoALabelPicks() {
     const QString pick = gitOut(m_path, {"rev-parse", "main~1"});
     QMimeData mime;
     mime.setData(QString::fromLatin1(kCommitsMimeType), pick.toUtf8());
-    QDragMoveEvent over(pill.center(), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+    auto over = dragMove(pill.center(), Qt::CopyAction, &mime);
     view.move(&over);
     QVERIFY(over.isAccepted());
     QCOMPARE(view.dropTargetForDiagnostics(), QStringLiteral("feature"));
 
     // Not a branch: the commit row beside the labels takes nothing.
-    QDragMoveEvent beside(QPoint(view.viewport()->width() - 5, pill.center().y()), Qt::CopyAction,
-                          &mime, Qt::LeftButton, Qt::NoModifier);
+    auto beside = dragMove(QPoint(view.viewport()->width() - 5, pill.center().y()), Qt::CopyAction, &mime);
     view.move(&beside);
     QVERIFY(!beside.isAccepted());
 
@@ -238,7 +237,7 @@ void PickOntoTest::dragOntoTheRailPicks() {
     const QString pick = gitOut(m_path, {"rev-parse", "main~1"});
     QMimeData mime;
     mime.setData(QString::fromLatin1(kCommitsMimeType), pick.toUtf8());
-    QDragMoveEvent over(at, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+    auto over = dragMove(at, Qt::CopyAction, &mime);
     rail.move(&over);
     QVERIFY(over.isAccepted());
     QSignalSpy dropped(&rail, &RefTreeView::commitsDroppedOnBranch);
@@ -335,7 +334,7 @@ void PickOntoTest::dropOnTheWorkingTreeAppliesTheChanges() {
     QMimeData mime;
     mime.setData(QString::fromLatin1(kCommitsMimeType), pick.toUtf8());
     const QPoint onWip = view.visualRect(model.index(0, CommitModel::Message)).center();
-    QDragMoveEvent over(onWip, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+    auto over = dragMove(onWip, Qt::CopyAction, &mime);
     view.move(&over);
     QVERIFY(over.isAccepted());
     QCOMPARE(view.dropTargetForDiagnostics(), QStringLiteral("//wip"));

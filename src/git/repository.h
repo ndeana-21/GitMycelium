@@ -97,12 +97,14 @@ public:
     std::vector<ChangedFile> workdirChangedFilesAgainst(const Oid& revision) const;
     FileDiff workdirFileDiffAgainst(const Oid& revision, const std::string& path) const;
 
-    std::vector<BlameLine> blame(const std::string& path, const Oid& revision = {}) const;
+    static std::vector<BlameLine> blame(const std::string& workDir, const std::string& path,
+                                        const Oid& revision);
 
     /// The commits that touched `path`, newest first, following renames
     /// (`git log --follow`); libgit2's revwalk has no equivalent.
-    std::vector<FileHistoryEntry> fileHistory(const std::string& path,
-                                              const std::string& revision = {}) const;
+    static std::vector<FileHistoryEntry> fileHistory(const std::string& workDir,
+                                                      const std::string& path,
+                                                      const std::string& revision);
     /// The entries of `directory` (empty for the top) in `revision`'s tree: folders
     /// first, then by name.
     std::vector<TreeEntry> treeEntries(const std::string& revision,
@@ -252,7 +254,8 @@ public:
     ///
     /// The base section is the point: without it there is no telling "our side is
     /// what the base had" from "our side wrote this".
-    std::string conflictMarkedContent(const std::string& path, bool* textAvailable) const;
+    std::string conflictMarkedContent(const std::string& path, bool* textAvailable,
+                                      ConflictStages* stages = nullptr) const;
 
     /// Size of a blob in bytes, or -1 when it is missing. Unlike `blobText` this
     /// answers for a binary blob.
@@ -299,7 +302,8 @@ public:
     /// `git merge-tree --write-tree`, without touching the working tree or the
     /// index. `available` is false when git refuses the pair outright — one side
     /// already reachable from the other.
-    MergePreview previewMerge(const std::string& ours, const std::string& theirs) const;
+    static MergePreview previewMerge(const std::string& workDir, const std::string& ours,
+                                     const std::string& theirs, Oid& mergedTree);
     /// Where the conflicts sit in our side of each file, read from the tree
     /// `git merge-tree --write-tree` left behind with its markers.
     std::map<std::string, std::vector<LineSpan>> predictedConflictLines(

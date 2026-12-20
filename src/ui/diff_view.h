@@ -40,6 +40,7 @@ public:
         bool hasRevision = false;
         std::string workingContent;
         bool hasWorking = false;
+        bool contentDeferred = false;
         /// What the File View is showing: "HEAD", a short hash, "Index", "Working tree".
         QString contentLabel;
         Staging staging = Staging::None;
@@ -50,7 +51,7 @@ public:
 
     explicit DiffView(QWidget* parent = nullptr);
 
-    void show(const Document& document);
+    void show(Document document);
     const Document& document() const { return m_document; }
     void setLoading(bool loading);
     bool loading() const;
@@ -66,6 +67,7 @@ public:
     /// Switches between the diff and the file's content. Used by the headless
     /// snapshot, which cannot click a toggle.
     void setFileView(bool on);
+    bool fileView() const { return m_fileView; }
     bool splitView() const { return m_split; }
     /// Switches the diff between unified and side-by-side. Used by the headless
     /// snapshot and by tests, which cannot click the toggle.
@@ -74,7 +76,7 @@ public:
     void setBlameView(bool on);
     /// Supplies the blame for the file currently shown. The window fetches it, because
     /// the viewer holds no repository.
-    void setBlame(const std::vector<BlameLine>& lines);
+    void setBlame(std::vector<BlameLine> lines);
     bool wrapEnabled() const { return m_wrap; }
     void setWrap(bool on);
     /// Test seam: the number of rendered blocks on a split pane (0 = left, 1 = right).
@@ -114,6 +116,7 @@ signals:
     /// Blame was switched on for the shown file; the window fetches it and calls
     /// setBlame(), because the viewer holds no repository.
     void blameRequested(QString path);
+    void contentRequested(QString path);
     void commitActivated(QString commit);
     /// The reader asked to open the shown file in the configured external diff tool.
     /// The window resolves which two revisions the viewer is showing.

@@ -29,10 +29,14 @@
 #include <QTreeView>
 #include <QVBoxLayout>
 
+#include <algorithm>
 #include <functional>
+#include <ranges>
 #include <map>
 #include <optional>
 #include <set>
+#include <unordered_set>
+#include <string_view>
 #include <utility>
 
 namespace gk {
@@ -558,7 +562,6 @@ QWidget* WorkingTreePanel::buildStashForm() {
 }
 
 void WorkingTreePanel::setChanges(const std::vector<FileChange>& changes) {
-    m_changes = changes;
     // The file the reader is on stays chosen across a refresh, and choosing it again
     // re-reads its diff: an edit saved in another program shows up where it is read.
     QString keptPath;
@@ -571,18 +574,33 @@ void WorkingTreePanel::setChanges(const std::vector<FileChange>& changes) {
             keptStaged = section->staged;
         }
     }
-    m_unstaged.model->setWorkingTreeSide(changes, false);
-    m_staged.model->setWorkingTreeSide(changes, true);
-    std::set<std::string> paths;
-    for (const FileChange& change : changes) {
-        paths.insert(change.path);
-    }
-    m_changedPaths = static_cast<int>(paths.size());
+    bool rebuilt = false;
+    bool keptSelection = false;
     for (Section* section : {&m_unstaged, &m_staged}) {
+        const auto side = std::views::filter([section](const FileChange& change) {
+            return change.staged == section->staged;
+        });
+        if (std::ranges::equal(m_changes | side, changes | side)) {
+            keptSelection |= !keptPath.isEmpty() && keptStaged == section->staged;
+            continue;
+        }
+        section->model->setWorkingTreeSide(changes, section->staged);
         section->view->expandAll();
+        rebuilt = true;
+    }
+    if (rebuilt) {
+        m_changes = changes;
+        std::unordered_set<std::string_view> paths;
+        paths.reserve(changes.size());
+        for (const FileChange& change : changes) {
+            paths.insert(change.path);
+        }
+        m_changedPaths = static_cast<int>(paths.size());
     }
     refreshCounts();
-    if (keptPath.isEmpty() ||
+    if (keptSelection) {
+        emit fileSelected(keptPath, keptStaged);
+    } else if (keptPath.isEmpty() ||
         (!selectPath(keptPath, keptStaged) && !selectPath(keptPath, !keptStaged))) {
         selectFirstFile();
     }

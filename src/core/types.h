@@ -133,6 +133,8 @@ struct FileChange {
     /// inside it (empty when not initialized).
     std::string recordedOid;
     std::string checkedOutOid;
+
+    bool operator==(const FileChange&) const = default;
 };
 
 enum class RepoOperation { None, Merge, Rebase, CherryPick, Revert };
@@ -307,6 +309,14 @@ struct ConflictEntry {
     Oid ours;
     Oid theirs;
     ConflictKind kind = ConflictKind::Unknown;
+
+    bool operator==(const ConflictEntry&) const = default;
+};
+
+struct ConflictStages {
+    std::string ours;
+    std::string base;
+    std::string theirs;
 };
 
 enum class MergeStatus {
@@ -476,6 +486,8 @@ struct WorktreeWip {
     /// A rebase is open in this checkout. Only the current checkout can know it cheaply.
     bool rebaseOpen = false;
     bool current = false;
+
+    bool operator==(const WorktreeWip&) const = default;
 };
 
 /// State of a submodule, as the leading character of `git submodule status` says.

@@ -190,6 +190,13 @@ std::shared_ptr<SessionSnapshot> RepoSession::readSnapshot() const {
         worktree.insert(worktree.end(), std::make_move_iterator(out->status.begin()),
                         std::make_move_iterator(out->status.end()));
         out->status = std::move(worktree);
+        if (out->info.operation != RepoOperation::None || out->squashing ||
+            std::any_of(out->status.begin(), out->status.end(), [](const FileChange& change) {
+                return change.kind == ChangeKind::Conflicted;
+            })) {
+            out->conflicts = conflicts();
+            out->resolvedConflicts = resolvedConflictPaths();
+        }
         if (!workDir.empty()) {
             out->stashes = StashOps(workDir).list();
             out->submodules = SubmoduleOps(workDir).list();
@@ -201,11 +208,8 @@ std::shared_ptr<SessionSnapshot> RepoSession::readSnapshot() const {
         const std::string worktreeDir = workDir.empty() ? out->info.gitDir : workDir;
         if (!worktreeDir.empty()) {
             out->worktrees = WorktreeOps(worktreeDir).list(workDir);
-            for (const WorktreeEntry& entry : out->worktrees) {
-                WorktreeWip wip;
-                if (!entry.current && !entry.bare && linkedWorktreeWip(entry, &wip)) {
-                    out->linkedWip.push_back(std::move(wip));
-                }
+            if (const auto previous = snapshot(); previous && out->worktrees.size() > 1) {
+                out->linkedWip = previous->linkedWip;
             }
         }
     } catch (const std::exception&) {
@@ -229,8 +233,56 @@ bool RepoSession::installSnapshot(std::shared_ptr<SessionSnapshot> snapshot) {
     return true;
 }
 
+static std::vector<WorktreeWip> readLinkedWorktrees(const SessionSnapshot& snapshot) {
+    std::vector<WorktreeWip> linked;
+    for (const WorktreeEntry& entry : snapshot.worktrees) {
+        WorktreeWip wip;
+        if (!entry.current && !entry.bare && RepoSession::linkedWorktreeWip(entry, &wip)) {
+            linked.push_back(std::move(wip));
+        }
+    }
+    return linked;
+}
+
 void RepoSession::primeSnapshot() {
-    installSnapshot(readSnapshot());
+    if (auto current = readSnapshot()) {
+        current->linkedWip = readLinkedWorktrees(*current);
+        installSnapshot(std::move(current));
+    }
+}
+
+void RepoSession::refreshLinkedWorktrees() {
+    {
+        QMutexLocker lock(&m_snapshotMutex);
+        if (m_linkedRunning || !m_snapshot || m_snapshot->worktrees.size() < 2) {
+            return;
+        }
+        m_linkedRunning = true;
+    }
+    startWorker([this] {
+        while (m_alive.load()) {
+            const auto current = snapshot();
+            const auto linked = current ? readLinkedWorktrees(*current) : std::vector<WorktreeWip>{};
+            std::shared_ptr<SessionSnapshot> updated;
+            if (current && linked != current->linkedWip) {
+                updated = std::make_shared<SessionSnapshot>(*current);
+                updated->linkedWip = linked;
+            }
+            {
+                QMutexLocker lock(&m_snapshotMutex);
+                if (current != m_snapshot && m_snapshot && m_snapshot->epoch == m_snapshotEpoch) {
+                    continue;
+                }
+                m_linkedRunning = false;
+                if (!updated || current != m_snapshot || current->epoch != m_snapshotEpoch) {
+                    return;
+                }
+                m_snapshot = std::move(updated);
+            }
+            emit linkedWorktreesReady();
+            return;
+        }
+    });
 }
 
 void RepoSession::requestSnapshot() {
@@ -270,6 +322,7 @@ void RepoSession::runSnapshotWorker() {
     }
     if (installed) {
         emit snapshotReady();
+        refreshLinkedWorktrees();
     }
     if (again) {
         runSnapshotWorker();
@@ -343,16 +396,28 @@ bool RepoSession::restoreFile(const QString& revision, const QString& path, bool
 }
 
 std::vector<BlameLine> RepoSession::blame(const QString& path, const QString& revision) const {
-    return readOr(std::vector<BlameLine>{}, [&](Repository& repo) {
-        return repo.blame(path.toStdString(), revision.toStdString());
-    });
+    if (!isOpen()) {
+        return {};
+    }
+    try {
+        return Repository::blame(paths().workDir, path.toStdString(), revision.toStdString());
+    } catch (const std::exception& e) {
+        emit const_cast<RepoSession*>(this)->readFailed(QString::fromUtf8(e.what()));
+        return {};
+    }
 }
 
 std::vector<FileHistoryEntry> RepoSession::fileHistory(const QString& path,
                                                       const QString& revision) const {
-    return readOr(std::vector<FileHistoryEntry>{}, [&](Repository& repo) {
-        return repo.fileHistory(path.toStdString(), revision.toStdString());
-    });
+    if (!isOpen()) {
+        return {};
+    }
+    try {
+        return Repository::fileHistory(paths().workDir, path.toStdString(), revision.toStdString());
+    } catch (const std::exception& e) {
+        emit const_cast<RepoSession*>(this)->readFailed(QString::fromUtf8(e.what()));
+        return {};
+    }
 }
 
 std::vector<TreeEntry> RepoSession::treeEntries(const QString& revision,
@@ -729,9 +794,9 @@ bool RepoSession::fileAtRevision(const QString& commitId, const QString& path, s
         return false;
     }
     try {
-        const std::string content = m_repo->fileAt(commitId.toStdString(), path.toStdString());
+        std::string content = m_repo->fileAt(commitId.toStdString(), path.toStdString());
         if (bytes) {
-            *bytes = content;
+            *bytes = std::move(content);
         }
         return true;
     } catch (const std::exception& error) {
@@ -752,9 +817,9 @@ bool RepoSession::workingFileContent(const QString& path, std::string* bytes,
         return false;
     }
     try {
-        const std::string content = m_repo->workdirFileContent(path.toStdString());
+        std::string content = m_repo->workdirFileContent(path.toStdString());
         if (bytes) {
-            *bytes = content;
+            *bytes = std::move(content);
         }
         return true;
     } catch (const std::exception& error) {
@@ -785,16 +850,14 @@ long long RepoSession::blobSize(const QString& oid) const {
     return m_repo->blobSize(oid.toStdString());
 }
 
-QString RepoSession::conflictMarkedContent(const QString& path, bool* textAvailable) const {
+QString RepoSession::conflictMarkedContent(const QString& path, bool* textAvailable,
+                                           ConflictStages* stages) const {
     if (textAvailable) {
         *textAvailable = false;
     }
-    QMutexLocker lock(&m_mutex);
-    if (!m_repo) {
-        return {};
-    }
-    return QString::fromStdString(
-        m_repo->conflictMarkedContent(path.toStdString(), textAvailable));
+    return readOr(QString(), [&](Repository& repo) {
+        return QString::fromStdString(repo.conflictMarkedContent(path.toStdString(), textAvailable, stages));
+    });
 }
 
 namespace {
@@ -1185,6 +1248,8 @@ RepoSession::AutoResolveOutcome RepoSession::autoResolveTrivialConflicts() {
         return outcome;
     }
 
+    AutoOptions options;
+    options.rebaseStep = m_repo->rebaseInProgress();
     for (const ConflictEntry& entry : m_repo->conflicts()) {
         const QString path = QString::fromStdString(entry.path);
         bool textAvailable = false;
@@ -1194,8 +1259,6 @@ RepoSession::AutoResolveOutcome RepoSession::autoResolveTrivialConflicts() {
             continue;
         }
 
-        AutoOptions options;
-        options.rebaseStep = m_repo->rebaseInProgress();
         const AutoResolved resolved = autoResolveMarkedConflicts(marked, options);
         if (resolved.leftCount > 0 || hasConflictMarkers(resolved.content)) {
             // Not written back. Half a resolution on disk under a conflict editor
@@ -1206,6 +1269,7 @@ RepoSession::AutoResolveOutcome RepoSession::autoResolveTrivialConflicts() {
         }
 
         try {
+            ++m_snapshotEpoch;
             m_repo->resolveConflict(entry.path, resolved.content);
         } catch (const std::exception& error) {
             outcome.needsAPerson << path;
@@ -1251,7 +1315,14 @@ RepoSession::SweepOutcome RepoSession::sweepOperationConflicts(std::size_t maxRo
     SweepOutcome outcome;
 
     for (std::size_t round = 0; round < maxRounds; ++round) {
-        const AutoResolveOutcome pass = autoResolveTrivialConflicts();
+        AutoResolveOutcome pass;
+        try {
+            pass = autoResolveTrivialConflicts();
+        } catch (const std::exception& error) {
+            outcome.error = QString::fromUtf8(error.what());
+            outcome.needsAPerson = true;
+            return outcome;
+        }
         outcome.hunksResolved += pass.hunksResolved;
         for (const QString& line : pass.resolvedDetail) {
             if (!outcome.autoDetail.contains(line)) {
@@ -1282,7 +1353,7 @@ RepoSession::SweepOutcome RepoSession::sweepOperationConflicts(std::size_t maxRo
             return outcome;
         }
 
-        if (m_repo->rebaseInProgress()) {
+        if (rebaseInProgress()) {
             RebaseResult result;
             QString error;
             if (!rebaseContinue(&result, &error)) {
@@ -1496,13 +1567,7 @@ std::string trimmed(const std::string& text) {
 } // namespace
 
 QString RepoSession::baseBranchForCurrentBranch() const {
-    QMutexLocker lock(&m_mutex);
-    if (!m_repo) {
-        return {};
-    }
-    // Repository::info(), not RepoSession::info(): the session mutex is already held
-    // here, and a nested lock on a non-recursive QMutex is a hang, not an error.
-    const RepoInfo repositoryInfo = m_repo->info();
+    const RepoInfo repositoryInfo = info();
     if (repositoryInfo.workDir.empty() || repositoryInfo.headBranch.empty()) {
         return {};
     }
@@ -1560,15 +1625,22 @@ MergePreview RepoSession::previewAgainstBase(QString* baseOut, QString* errorOut
 MergePreview RepoSession::previewMerge(const QString& ours, const QString& theirs,
                                         QString* errorOut) const {
     MergePreview preview;
-    QMutexLocker lock(&m_mutex);
-    if (!m_repo) {
+    if (!isOpen()) {
         if (errorOut) {
             *errorOut = QStringLiteral("no repository is open");
         }
         return preview;
     }
     try {
-        preview = m_repo->previewMerge(ours.toStdString(), theirs.toStdString());
+        Oid tree;
+        const auto dir = paths().workDir;
+        preview = Repository::previewMerge(dir, ours.toStdString(), theirs.toStdString(), tree);
+        if (!preview.conflictedPaths.empty()) {
+            QMutexLocker lock(&m_mutex);
+            if (m_repo && paths().workDir == dir) {
+                preview.conflictedLines = m_repo->predictedConflictLines(tree, preview.conflictedPaths);
+            }
+        }
     } catch (const GitError& error) {
         if (errorOut) {
             *errorOut = QString::fromStdString(error.what());
@@ -1811,11 +1883,9 @@ bool RepoSession::rewriteHistory(const QString& upstream, const std::vector<Rewr
 
 std::vector<RebaseCandidate> RepoSession::rebaseCandidates(const QString& upstream,
                                                            const QString& tip) const {
-    QMutexLocker lock(&m_mutex);
-    if (!m_repo) {
-        return {};
-    }
-    return m_repo->rebaseCandidates(upstream.toStdString(), tip.toStdString());
+    return readOr(std::vector<RebaseCandidate>{}, [&](Repository& repo) {
+        return repo.rebaseCandidates(upstream.toStdString(), tip.toStdString());
+    });
 }
 
 bool RepoSession::dropCommit(const QString& commitId, QString* errorOut) {
@@ -2353,15 +2423,15 @@ std::vector<WorktreeWip> RepoSession::worktreeWip(
 
     // A rebase stopped for `edit` leaves a clean tree, but the work is not done —
     // the row has to exist so the reader can see the operation and finish it.
-    const bool rebaseOpen = rebaseInProgress();
+    const auto cached = snapshot();
+    const bool rebaseOpen = cached ? cached->rebasing : rebaseInProgress();
 
-    std::vector<WorktreeEntry> list = worktrees();
+    auto list = cached ? cached->worktrees : worktrees();
     std::stable_sort(list.begin(), list.end(),
                      [](const WorktreeEntry& a, const WorktreeEntry& b) {
                          return a.current && !b.current;
                      });
 
-    const auto cached = snapshot();
     for (const WorktreeEntry& entry : list) {
         if (entry.bare) {
             continue;
@@ -2383,7 +2453,7 @@ std::vector<WorktreeWip> RepoSession::worktreeWip(
             const auto found =
                 std::find_if(cached->linkedWip.begin(), cached->linkedWip.end(),
                              [&entry](const WorktreeWip& linked) { return linked.path == entry.path; });
-            if (found == cached->linkedWip.end()) {
+            if (found == cached->linkedWip.end() || entry.prunable || found->head != entry.head) {
                 continue;
             }
             wip = *found;

@@ -7,7 +7,9 @@
 #include <QByteArray>
 #include <QDir>
 #include <QFile>
+#include <QScrollBar>
 #include <QTemporaryDir>
+#include <QTextBrowser>
 #include <QToolButton>
 #include <QFrame>
 #include <QPushButton>
@@ -91,6 +93,7 @@ private slots:
     void cleanup();
 
     void regionsAreOfferedAndAssembledFromChoices();
+    void independentCardsAndManualEditsSurviveRefresh();
     void bothOrdersConcatenateTheSides();
     void takeBaseRestoresTheCommonAncestor();
     void anUnresolvedRegionKeepsItsMarkersAndRefusesToSave();
@@ -262,6 +265,70 @@ void ConflictViewTest::regionsAreOfferedAndAssembledFromChoices() {
     QVERIFY(view.setRegionChoice(0, "ours"));
     QCOMPARE(view.unresolvedRegionCount(), 0);
     QCOMPARE(view.assembledText(), QStringLiteral("line1\nMAIN\nline3\n"));
+    auto* result = view.findChild<QTextBrowser*>();
+    QVERIFY(result);
+    for (const QString& side : {QStringLiteral("clear"), QStringLiteral("theirs")}) {
+        QVERIFY(view.setRegionChoice(0, side));
+        QCOMPARE(result->toPlainText().count("line1"), 1);
+        QCOMPARE(result->toPlainText().count("line3"), 1);
+        QCOMPARE(result->toPlainText().count("Conflict 1/1"), 1);
+    }
+    const QString chosen = view.assembledText();
+    view.reload();
+    QCOMPARE(view.assembledText(), chosen);
+}
+
+void ConflictViewTest::independentCardsAndManualEditsSurviveRefresh() {
+    QVERIFY(git(m_path, {"merge", "--abort"}));
+    const QString middle = QStringLiteral("unchanged\n").repeated(200);
+    auto commit = [&](const QString& name) {
+        return writeFile(m_path, "a.txt", name + "1\n" + middle + name + "2\nend\n") &&
+               git(m_path, kIdentity + QStringList{"commit", "-qam", name});
+    };
+    QVERIFY(commit("base"));
+    QVERIFY(git(m_path, {"checkout", "-qb", "two"}));
+    QVERIFY(commit("incoming"));
+    QVERIFY(git(m_path, {"checkout", "-q", "main"}));
+    QVERIFY(commit("local"));
+    QVERIFY(!git(m_path, kIdentity + QStringList{"merge", "two"}));
+    RepoSession session;
+    QVERIFY(session.open(m_path));
+    ConflictView view(&session);
+    view.resize(1200, 800);
+    view.show();
+    view.reload();
+    QCOMPARE(view.regionCount(), 2);
+    auto* result = view.findChild<QTextBrowser*>();
+    QVERIFY(result);
+    for (int i : {1, 0, 1, 0}) {
+        QVERIFY(view.setRegionChoice(i, i ? "theirs" : "ours"));
+        QCOMPARE(result->toPlainText().count("Conflict 1/2"), 1);
+        QCOMPARE(result->toPlainText().count("Conflict 2/2"), 1);
+        QCOMPARE(result->toPlainText().count("unchanged"), 200);
+        QCOMPARE(result->toPlainText().count("end"), 1);
+    }
+    QCOMPARE(view.assembledText(), "local1\n" + middle + "incoming2\nend\n");
+    view.goToNextRegion();
+    QCOMPARE(view.currentRegion(), 1);
+    const int position = result->verticalScrollBar()->value();
+    QVERIFY(position > 0);
+    view.reload();
+    QCOMPARE(result->verticalScrollBar()->value(), position);
+    QCOMPARE(view.unresolvedRegionCount(), 0);
+
+    view.setManualMode(true);
+    for (auto* pane : view.findChildren<QTextEdit*>()) {
+        if (!pane->isReadOnly()) {
+            pane->setPlainText("hand edited");
+        }
+    }
+    QVERIFY(writeFile(m_path, "a.txt", "external edit\n"));
+    view.reload();
+    QVERIFY(view.manualMode());
+    QCOMPARE(view.resultText(), QStringLiteral("hand edited"));
+    QString error;
+    QVERIFY2(view.stageWorkingTree(&error), qPrintable(error));
+    QCOMPARE(gitOut(m_path, {"show", ":a.txt"}), QStringLiteral("external edit\n"));
 }
 
 void ConflictViewTest::bothOrdersConcatenateTheSides() {

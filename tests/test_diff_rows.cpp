@@ -33,6 +33,7 @@ class DiffRowsTest : public QObject {
 private slots:
     void anEmptyHunkHasNoRows();
     void contextSitsOnBothSides();
+    void aLimitKeepsPartnersOutsideTheVisibleLines();
     void aPairedChangeSharesOneRow();
     void anExcessRemovalStandsAlone();
     void anExcessAdditionStandsAlone();
@@ -42,6 +43,15 @@ private slots:
 
 void DiffRowsTest::anEmptyHunkHasNoRows() {
     QVERIFY(alignedRows(DiffHunk{}).empty());
+}
+
+void DiffRowsTest::aLimitKeepsPartnersOutsideTheVisibleLines() {
+    const auto hunk = hunkOf({DiffLineKind::Removed, DiffLineKind::Removed, DiffLineKind::Added});
+    QVERIFY(alignedRows(hunk, 0).empty());
+    const auto rows = alignedRows(hunk, 1);
+    QCOMPARE(rows.size(), std::size_t{1});
+    QCOMPARE(rows[0].left, 0);
+    QCOMPARE(rows[0].right, 2);
 }
 
 void DiffRowsTest::contextSitsOnBothSides() {

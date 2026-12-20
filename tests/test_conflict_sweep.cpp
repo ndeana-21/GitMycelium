@@ -195,7 +195,10 @@ void ConflictSweepTest::theAutoPassSaysWhyAConflictNeededNobody() {
              qPrintable(error));
     QCOMPARE(result.status, RebaseStatus::Conflicted);
 
+    session.primeSnapshot();
+    QVERIFY(session.snapshot() && !session.snapshot()->conflicts.empty());
     const RepoSession::AutoResolveOutcome pass = session.autoResolveTrivialConflicts();
+    QVERIFY(!session.snapshot());
     QVERIFY(pass.stagedFiles.contains(QStringLiteral("f.txt")));
     QVERIFY(pass.needsAPerson.isEmpty());
     QCOMPARE(pass.resolvedDetail.size(), 1);

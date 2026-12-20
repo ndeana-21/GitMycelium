@@ -237,17 +237,31 @@ FileBrowser::FileBrowser(QWidget* parent) : QWidget(parent) {
     connect(m_changes, &DiffView::closeRequested, this,
             [this] { m_viewerStack->setCurrentIndex(0); });
     connect(m_changes, &DiffView::commitActivated, this, &FileBrowser::commitActivated);
+    connect(m_changes, &DiffView::contentRequested, this, [this] {
+        if (m_changes->loading()) {
+            return;
+        }
+        const auto commit = m_changes->document().contentLabel.toStdString();
+        for (std::size_t row = 0; row < m_entries.size(); ++row) {
+            if (m_entries[row].id == commit) {
+                showHistoryEntry(static_cast<int>(row));
+                return;
+            }
+        }
+    });
     connect(m_changes, &DiffView::blameRequested, this, [this](const QString& path) {
-        if (!m_session) {
+        if (!m_session || m_changes->loading() || path.isEmpty()) {
             return;
         }
         const QString revision = m_changes->document().contentLabel;
         track(true);
         m_session->readAsync<std::vector<BlameLine>>(
             this, [path, revision](RepoSession& session) { return session.blame(path, revision); },
-            [this](std::vector<BlameLine> lines) {
+            [this, generation = m_generation, entry = m_historyEntry](std::vector<BlameLine> lines) {
                 track(false);
-                m_changes->setBlame(lines);
+                if (generation == m_generation && entry == m_historyEntry && m_changes->blameView()) {
+                    m_changes->setBlame(std::move(lines));
+                }
             });
     });
     m_viewerStack->addWidget(m_changes);
@@ -716,7 +730,7 @@ void FileBrowser::showHistoryEntry(int row) {
     track(true);
     m_session->readAsync<DiffView::Document>(
         this,
-        [entry](RepoSession& session) {
+        [entry, loadBinary = m_changes->fileView() || m_changes->blameView()](RepoSession& session) {
             const QString commit = QString::fromStdString(entry.id);
             const QString atPath = QString::fromStdString(entry.path);
             DiffView::Document document;
@@ -730,19 +744,17 @@ void FileBrowser::showHistoryEntry(int row) {
             } else {
                 document.diff = session.commitFileDiff(commit, atPath);
             }
-            std::string bytes;
-            if (session.fileAtRevision(commit, atPath, &bytes, nullptr)) {
-                document.revisionContent = std::move(bytes);
-                document.hasRevision = true;
+            document.contentLabel = commit;
+            document.contentDeferred = document.diff.binary && !loadBinary;
+            if (!document.contentDeferred) {
+                document.hasRevision = session.fileAtRevision(commit, atPath, &document.revisionContent, nullptr);
             }
-            document.contentLabel = commit.left(7);
             return document;
         },
-        [this, generation, path](DiffView::Document document) {
+        [this, generation, path, token = ++m_historyEntry](DiffView::Document document) {
             track(false);
-            if (generation == m_generation && path == m_openPath) {
-                m_changes->show(document);
-                m_changes->setLoading(false);
+            if (generation == m_generation && token == m_historyEntry && path == m_openPath) {
+                m_changes->show(std::move(document));
             }
         });
 }

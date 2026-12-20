@@ -10,6 +10,7 @@
 #include <QLocale>
 #include <QMimeData>
 #include <QSize>
+#include <QThreadPool>
 #include <QStringList>
 
 #include <algorithm>
@@ -416,26 +417,16 @@ const BranchPath& CommitModel::branchPath() const {
     if (m_pathAnchor.isEmpty() || static_cast<int>(m_graph.size()) != rows) {
         return m_path;
     }
-    const std::string anchor = m_pathAnchor.toStdString();
-    std::unordered_map<std::string_view, int> rowOf;
-    rowOf.reserve(static_cast<std::size_t>(rows));
-    int anchorRow = -1;
-    for (int row = 0; row < rows; ++row) {
-        const std::string& id = m_rows.at(row).id;
-        rowOf.emplace(id, row);
-        if (id == anchor) {
-            anchorRow = row;
-        }
-    }
+    const int anchorRow = m_graph.rowOf(m_pathAnchor.toStdString());
     m_path = BranchPath::trace(
         anchorRow, rows, [this](int row) { return &m_graph.node(static_cast<std::size_t>(row)); },
-        [this, &rowOf](int row) {
+        [this](int row) {
             const std::vector<Oid>& parents = m_rows.at(row).parents;
             if (parents.empty()) {
                 return -1;
             }
-            const auto found = rowOf.find(parents.front());
-            return found == rowOf.end() ? BranchPath::kNotLoaded : found->second;
+            const int parent = m_graph.rowOf(parents.front());
+            return parent < 0 ? BranchPath::kNotLoaded : parent;
         });
     return m_path;
 }
@@ -443,6 +434,9 @@ const BranchPath& CommitModel::branchPath() const {
 int CommitModel::rowForCommit(const QString& commitId) const {
     const std::string id = commitId.toStdString();
     const int loaded = static_cast<int>(m_rows.size());
+    if (m_graph.size() == static_cast<std::size_t>(loaded)) {
+        return m_graph.rowOf(id);
+    }
     for (int row = 0; row < loaded; ++row) {
         if (m_rows.at(row).id == id) {
             return row;
@@ -506,8 +500,12 @@ void CommitModel::ensureShownRefs() const {
     if (!m_shownDirty) {
         return;
     }
-    m_shownDirty = false;
     m_shownRefs = m_refsByCommit;
+    // A view can request a label during a row change, before the graph catches up.
+    if (m_graph.size() != static_cast<std::size_t>(m_rows.size())) {
+        return;
+    }
+    m_shownDirty = false;
     if (m_showMergedRemotes || m_trunkBranch.isEmpty()) {
         return;
     }
@@ -515,29 +513,25 @@ void CommitModel::ensureShownRefs() const {
     // merge, a branch merged by fast-forward) names a trunk commit, not a line of its
     // own: its badge hung on the trunk and read as the trunk's. It stays in the branch
     // tree; a local branch, the trunk itself and a remote with a local twin are kept.
-    std::unordered_map<std::string_view, int> rowOf;
-    rowOf.reserve(static_cast<std::size_t>(m_rows.size()));
     int trunkRow = -1;
+    bool hasRemote = false;
     QSet<QString> localNames;
     for (const auto& [oid, bucket] : m_refsByCommit) {
         for (const RefInfo& ref : bucket) {
             if (ref.kind == RefKind::LocalBranch) {
                 localNames.insert(QString::fromStdString(ref.shortName));
             }
+            hasRemote |= ref.kind == RefKind::RemoteBranch;
+            if (isTrunk(ref)) {
+                const int row = m_graph.rowOf(oid);
+                if (row >= 0 && (trunkRow < 0 || row < trunkRow)) {
+                    trunkRow = row;
+                }
+            }
         }
     }
-    for (int row = 0; row < m_rows.size(); ++row) {
-        const std::string& id = m_rows.at(row).id;
-        rowOf.emplace(id, row);
-        if (trunkRow >= 0) {
-            continue;
-        }
-        const auto labelled = m_refsByCommit.find(id);
-        if (labelled != m_refsByCommit.end() &&
-            std::any_of(labelled->second.begin(), labelled->second.end(),
-                        [this](const RefInfo& ref) { return isTrunk(ref); })) {
-            trunkRow = row;
-        }
+    if (!hasRemote) {
+        return;
     }
     for (int row = trunkRow; row >= 0;) {
         const CommitInfo& commit = m_rows.at(row);
@@ -560,8 +554,8 @@ void CommitModel::ensureShownRefs() const {
         if (commit.parents.empty()) {
             break;
         }
-        const auto parent = rowOf.find(commit.parents.front());
-        row = parent == rowOf.end() || parent->second <= row ? -1 : parent->second;
+        const int parent = m_graph.rowOf(commit.parents.front());
+        row = parent <= row ? -1 : parent;
     }
 }
 
@@ -584,7 +578,7 @@ std::unordered_map<std::string, GraphNodeType> CommitModel::nodeTypeHints() cons
 
     // Date separators: the layout has to know about them during the walk, or it
     // would try to place a lane for a row that is not a commit.
-    for (int row = m_wipCount; row < m_rows.size(); ++row) {
+    for (int row = m_wipCount; m_timelineCount && row < m_rows.size(); ++row) {
         if (isTimelineRow(row)) {
             hints[m_rows.at(row).id] = GraphNodeType::Timeline;
         }
@@ -807,11 +801,46 @@ bool CommitModel::rebuildTipPriority(bool relayout) {
             priority[wip.id] = parentPriority;
         }
     }
-    const bool changed = m_graph.setTipPriority(std::move(priority), relayout);
+    const bool background = relayout && m_session && m_rows.size() > RepoSession::kPageSize;
+    const bool changed = m_graph.setTipPriority(std::move(priority), relayout && !background);
+    if (!relayout || changed) {
+        ++m_layoutRevision;
+    }
+    if (changed && background) {
+        requestRelayout();
+        return true;
+    }
     m_pathDirty = true;
     m_shownDirty = true;
     emit graphChanged();
     return changed;
+}
+
+void CommitModel::requestRelayout() {
+    if (m_layoutRunning || m_rows.isEmpty()) {
+        return;
+    }
+    m_layoutRunning = true;
+    auto layout = std::make_shared<GraphLayout>(m_graph.forRelayout());
+    m_session->readAsync<std::shared_ptr<GraphLayout>>(
+        this, [layout](RepoSession&) {
+            layout->relayout();
+            return layout;
+        },
+        [this, revision = m_layoutRevision](std::shared_ptr<GraphLayout> ready) {
+            m_layoutRunning = false;
+            if (revision != m_layoutRevision || ready->size() != m_graph.size()) {
+                requestRelayout();
+            } else {
+                std::swap(m_graph, *ready);
+                m_graph.setNodeTypeHints(nodeTypeHints());
+                m_pathDirty = true;
+                emit graphChanged();
+                emit dataChanged(index(0, Graph), index(rowCount() - 1, Graph));
+            }
+            // Releasing the old graph also walks every loaded row.
+            QThreadPool::globalInstance()->start([old = std::move(ready)]() mutable { old.reset(); });
+        });
 }
 
 void CommitModel::setRefIcons(bool show) {
@@ -1201,7 +1230,7 @@ void CommitModel::onPage(CommitPage page) {
     }
 
     int separators = 0;
-    const std::vector<CommitInfo> block = withSeparators(page.commits, lastRealCommit(), &separators);
+    auto block = withSeparators(page.commits, lastRealCommit(), &separators);
 
     const int first = m_rows.size();
     const int last = first + static_cast<int>(block.size()) - 1;
@@ -1218,8 +1247,10 @@ void CommitModel::onPage(CommitPage page) {
         installRefs(page.refs, false);
         m_graph.setCommits(asVector(m_rows));
     } else {
-        m_graph.setNodeTypeHints(nodeTypeHints());
-        m_graph.append(block);
+        if (separators) {
+            m_graph.setNodeTypeHints(nodeTypeHints());
+        }
+        m_graph.append(std::move(block));
     }
     m_pathDirty = true;
     m_shownDirty = true;
@@ -1340,6 +1371,7 @@ void CommitModel::reset() {
     m_replacing = false;
     beginResetModel();
     m_rows.clear();
+    ++m_layoutRevision;
     m_graph.reset();
     m_pathDirty = true;
     m_shownDirty = true;

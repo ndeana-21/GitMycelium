@@ -175,18 +175,20 @@ void CommitFilesModel::rebuild() {
     // sorting the files sorts every level of the tree as well.
     std::vector<int> order;
     order.reserve(m_files.size());
+    std::vector<QString> paths;
+    paths.reserve(m_files.size());
     for (std::size_t i = 0; i < m_files.size(); ++i) {
-        if (!m_folderFilter.isEmpty() &&
-            !QString::fromStdString(m_files.at(i).path).startsWith(m_folderFilter)) {
+        paths.push_back(QString::fromStdString(m_files[i].path));
+        if (!m_folderFilter.isEmpty() && !paths.back().startsWith(m_folderFilter)) {
             continue;
         }
         order.push_back(static_cast<int>(i));
     }
-    std::stable_sort(order.begin(), order.end(), [this](int a, int b) {
+    std::stable_sort(order.begin(), order.end(), [this, &paths](int a, int b) {
         const ChangedFile& left = m_files.at(static_cast<std::size_t>(a));
         const ChangedFile& right = m_files.at(static_cast<std::size_t>(b));
-        const QString leftPath = QString::fromStdString(left.path);
-        const QString rightPath = QString::fromStdString(right.path);
+        const QString& leftPath = paths[a];
+        const QString& rightPath = paths[b];
         switch (m_sort) {
         case PathDescending:
             return QString::compare(leftPath, rightPath, Qt::CaseInsensitive) > 0;
@@ -201,7 +203,7 @@ void CommitFilesModel::rebuild() {
         return QString::compare(leftPath, rightPath, Qt::CaseInsensitive) < 0;
     });
 
-    const auto makeFileItem = [this](int index) {
+    const auto makeFileItem = [this, &paths](int index) {
         const ChangedFile& file = m_files.at(static_cast<std::size_t>(index));
         const bool submodule = m_submodule.at(static_cast<std::size_t>(index));
         // A submodule row is a pointer, not a file: the submodule glyph and the two
@@ -210,7 +212,7 @@ void CommitFilesModel::rebuild() {
             submodule ? StatusLook{Glyph::Submodule, theme::accentAlt(),
                                    QStringLiteral("submodule pointer")}
                       : lookFor(file.kind);
-        const QString path = QString::fromStdString(file.path);
+        const QString& path = paths[index];
 
         // In the tree the folder above the row already carries the rest of the
         // path; in the flat list there is no folder, so the row must carry it all.
@@ -278,7 +280,7 @@ void CommitFilesModel::rebuild() {
     QStringList names;
     names.reserve(static_cast<int>(order.size()));
     for (const int index : order) {
-        names.push_back(QString::fromStdString(m_files.at(static_cast<std::size_t>(index)).path));
+        names.push_back(paths[index]);
     }
     const PathFolder root = buildPathTree(names, order);
 

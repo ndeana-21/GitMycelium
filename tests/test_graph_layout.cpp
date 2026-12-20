@@ -329,6 +329,13 @@ private slots:
         }
 
         compareLayouts(oneShot, paged);
+        auto pending = paged.forRelayout();
+        paged.append({mk("extra", {})});
+        QCOMPARE(paged.rowOf("extra"), static_cast<int>(all.size()));
+        paged.reset();
+        pending.relayout();
+        compareLayouts(oneShot, pending);
+        QCOMPARE(pending.rowOf("extra"), -1);
     }
 
     void aParentInALaterPageResolvesItsEdge() {

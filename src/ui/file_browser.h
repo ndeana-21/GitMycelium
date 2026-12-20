@@ -129,6 +129,7 @@ private:
     QString m_revealPath;
     QString m_contentTitle;
     quint64 m_generation = 0;
+    quint64 m_historyEntry = 0;
     int m_pending = 0;
     bool m_crlf = false;
     bool m_editable = false;

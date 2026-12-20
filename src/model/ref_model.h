@@ -4,6 +4,7 @@
 #include "model/path_tree.h"
 
 #include <QColor>
+#include <QRegularExpression>
 #include <QSet>
 #include <QStandardItemModel>
 #include <QString>
@@ -195,6 +196,7 @@ private:
     QString m_filter;
     QString m_filterError;
     bool m_regex = false;
+    QRegularExpression m_pattern;
 };
 
 } // namespace gk

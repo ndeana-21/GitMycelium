@@ -10,7 +10,7 @@
 
 #include <QAction>
 #include <QDir>
-#include <QDragMoveEvent>
+#include "drag_move.h"
 #include <QFile>
 #include <QMimeData>
 #include <QTemporaryDir>
@@ -188,13 +188,11 @@ private slots:
         main.kind = RefKind::LocalBranch;
         std::unique_ptr<QMimeData> mime(RefModel::mimeDataForRef(main));
         QVERIFY(mime);
-        QDragMoveEvent over(pill.center(), Qt::MoveAction, mime.get(), Qt::LeftButton,
-                            Qt::NoModifier);
+        auto over = dragMove(pill.center(), Qt::MoveAction, mime.get());
         view.move(&over);
         QCOMPARE(view.dropTargetForDiagnostics(), QStringLiteral("topic"));
 
-        QDragMoveEvent away(QPoint(view.viewport()->width() - 5, view.viewport()->height() - 5),
-                            Qt::MoveAction, mime.get(), Qt::LeftButton, Qt::NoModifier);
+        auto away = dragMove(QPoint(view.viewport()->width() - 5, view.viewport()->height() - 5), Qt::MoveAction, mime.get());
         view.move(&away);
         QVERIFY(view.dropTargetForDiagnostics().isEmpty());
     }

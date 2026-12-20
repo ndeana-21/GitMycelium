@@ -67,6 +67,7 @@ private slots:
     void init();
     void cleanup();
     void aFileIsReadAndTracedAcrossARename();
+    void binaryHistoryLoadsContentOnDemand();
     void theWorkingTreeIsEditedInPlace();
     void aFileOpenInTheDiffOpensInTheFilesTab();
     void aNestedFileOfACommitIsShownInTheTree();
@@ -170,6 +171,46 @@ void FileBrowserTest::aFileIsReadAndTracedAcrossARename() {
     QVERIFY(!files->editable());
     QVERIFY(files->editor()->isReadOnly());
     QVERIFY(files->viewerTitle().endsWith(QStringLiteral("read-only")));
+}
+
+void FileBrowserTest::binaryHistoryLoadsContentOnDemand() {
+    const QByteArray first("a\0b", 3);
+    QVERIFY(writeFile(m_path + "/file.bin", first));
+    QVERIFY(commit("add binary"));
+    const auto revision = gitOut(m_path, {"rev-parse", "HEAD"});
+    QVERIFY(writeFile(m_path + "/file.bin", QByteArray("c\0d", 3)));
+    QVERIFY(commit("change binary"));
+    const QByteArray text("now text\n");
+    QVERIFY(writeFile(m_path + "/file.bin", text));
+    QVERIFY(commit("replace binary with text"));
+    MainWindow window;
+    window.setHeadless(true);
+    QVERIFY(window.openRepository(m_path));
+    auto* files = openFiles(window);
+    QVERIFY(files);
+    files->openFile("file.bin");
+    QTRY_VERIFY(!files->busy());
+    files->showHistoryEntry(1);
+    files->showHistoryEntry(2);
+    QTRY_VERIFY(!files->busy());
+    auto* changes = files->changesView();
+    QCOMPARE(changes->document().contentLabel, revision);
+    QVERIFY(changes->document().contentDeferred);
+    QVERIFY(changes->document().revisionContent.empty());
+    changes->setFileView(true);
+    QTRY_VERIFY(!files->busy());
+    QVERIFY(!changes->document().contentDeferred);
+    QVERIFY(changes->document().hasRevision);
+    QVERIFY(changes->document().revisionContent.empty()); // fileAt excludes binary text
+
+    // A binary diff can have a readable new side.
+    changes->setFileView(false);
+    files->showHistoryEntry(0);
+    QTRY_VERIFY(!files->busy());
+    QVERIFY(changes->document().contentDeferred);
+    changes->setFileView(true);
+    QTRY_VERIFY(!files->busy());
+    QCOMPARE(changes->document().revisionContent, text.toStdString());
 }
 
 void FileBrowserTest::theWorkingTreeIsEditedInPlace() {

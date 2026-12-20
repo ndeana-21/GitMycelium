@@ -117,12 +117,11 @@ std::vector<GraphRowEdge> rowEdgesOf(const GraphNode& node) {
 }
 
 void GraphLayout::reset() {
-    m_commits.clear();
+    m_pages.clear();
     m_nodes.clear();
     m_tipColors.clear();
     m_typeHints.clear();
     m_laneCount = 0;
-    m_walkReady = false;
     m_expected.clear();
     m_awaited.clear();
     m_laneColors.clear();
@@ -135,22 +134,39 @@ void GraphLayout::reset() {
     m_orderedLanes = 0;
 }
 
-void GraphLayout::setCommits(const std::vector<CommitInfo>& commits) {
-    m_commits = commits;
+int GraphLayout::rowOf(const Oid& id) const {
+    const auto it = m_rowOf.find(id);
+    return it == m_rowOf.end() ? -1 : it->second;
+}
+
+GraphLayout GraphLayout::forRelayout() const {
+    GraphLayout layout;
+    layout.m_pages = m_pages;
+    layout.m_tipColors = m_tipColors;
+    layout.m_tipPriority = m_tipPriority;
+    layout.m_typeHints = m_typeHints;
+    return layout;
+}
+
+void GraphLayout::setCommits(std::vector<CommitInfo> commits) {
+    m_pages.clear();
+    if (!commits.empty()) {
+        m_pages.push_back(std::make_shared<const Commits>(std::move(commits)));
+    }
     rebuild();
 }
 
-void GraphLayout::append(const std::vector<CommitInfo>& commits) {
+void GraphLayout::append(std::vector<CommitInfo> commits) {
     if (commits.empty()) {
         return;
     }
-    const std::size_t firstNew = m_commits.size();
-    m_commits.insert(m_commits.end(), commits.begin(), commits.end());
-    if (!m_walkReady) {
+    m_pages.push_back(std::make_shared<const Commits>(std::move(commits)));
+    if (m_nodes.empty()) {
         rebuild();
         return;
     }
-    processRows(firstNew, m_commits.size());
+    const std::size_t firstNew = m_nodes.size();
+    processRows(*m_pages.back());
     updateLaneOrder(firstNew);
 }
 
@@ -178,22 +194,28 @@ bool GraphLayout::setTipPriority(std::unordered_map<std::string, int> tipPriorit
 }
 
 void GraphLayout::relayout() {
-    if (!m_commits.empty()) {
+    if (!m_pages.empty()) {
         rebuild();
     }
 }
 
 void GraphLayout::setNodeTypeHints(std::unordered_map<std::string, GraphNodeType> hints) {
-    m_typeHints = std::move(hints);
-    // Relabelling only: the lane a node sits on is a property of the walk, and a
-    // stash tip still occupies the lane its parents put it in.
-    for (std::size_t i = 0; i < m_nodes.size() && i < m_commits.size(); ++i) {
-        const auto it = m_typeHints.find(m_commits[i].id);
-        m_nodes[i].type = it != m_typeHints.end()
-                              ? it->second
-                              : (m_nodes[i].isMerge ? GraphNodeType::Merge
-                                                    : GraphNodeType::Commit);
+    if (m_typeHints == hints) {
+        return;
     }
+    // Only the old and new hints can affect rows that have already been laid out.
+    for (const auto& [id, type] : m_typeHints) {
+        if (const int row = rowOf(id); row >= 0 && !hints.contains(id)) {
+            auto& node = m_nodes[static_cast<std::size_t>(row)];
+            node.type = node.isMerge ? GraphNodeType::Merge : GraphNodeType::Commit;
+        }
+    }
+    for (const auto& [id, type] : hints) {
+        if (const int row = rowOf(id); row >= 0) {
+            m_nodes[static_cast<std::size_t>(row)].type = type;
+        }
+    }
+    m_typeHints = std::move(hints);
 }
 
 int GraphLayout::freeColor(const std::vector<int>& laneColors) const {
@@ -234,15 +256,13 @@ void GraphLayout::rebuild() {
     m_laneOrderInv.clear();
     m_orderedLanes = 0;
     m_laneCount = 0;
-    m_walkReady = false;
-    if (m_commits.empty()) {
-        return;
+    for (const auto& page : m_pages) {
+        processRows(*page);
     }
-    processRows(0, m_commits.size());
     updateLaneOrder(0);
 }
 
-void GraphLayout::processRows(std::size_t from, std::size_t to) {
+void GraphLayout::processRows(const std::vector<CommitInfo>& page) {
     constexpr int kUnprioritised = 1000;
 
     const auto addAwaited = [this](int lane, const std::string& oid) {
@@ -304,14 +324,15 @@ void GraphLayout::processRows(std::size_t from, std::size_t to) {
         return static_cast<int>(m_expected.size()) - 1;
     };
 
-    for (std::size_t i = from; i < to; ++i) {
-        const CommitInfo& commit = m_commits[i];
+    for (const CommitInfo& commit : page) {
+        const std::size_t i = m_nodes.size();
 
         // A timeline row is a separator, not a commit: it takes no lane and ends
         // none, so the lines simply carry through it. One node is still pushed so
         // that a row index keeps meaning the same graph node it always did.
         if (const auto hint = m_typeHints.find(commit.id);
             hint != m_typeHints.end() && hint->second == GraphNodeType::Timeline) {
+            m_rowOf.emplace(commit.id, static_cast<int>(i));
             GraphNode spacer;
             spacer.type = GraphNodeType::Timeline;
             spacer.activeLanesAbove = m_lastActiveBelow;
@@ -439,7 +460,6 @@ void GraphLayout::processRows(std::size_t from, std::size_t to) {
     }
 
     m_laneCount = static_cast<int>(m_expected.size());
-    m_walkReady = true;
 }
 
 void GraphLayout::updateLaneOrder(std::size_t firstNewRow) {

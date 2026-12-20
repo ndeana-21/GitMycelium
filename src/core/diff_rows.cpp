@@ -4,13 +4,13 @@
 
 namespace gk {
 
-std::vector<DiffRow> alignedRows(const DiffHunk& hunk) {
+std::vector<DiffRow> alignedRows(const DiffHunk& hunk, std::size_t limit) {
     std::vector<DiffRow> rows;
-    rows.reserve(hunk.lines.size());
+    rows.reserve(std::min(hunk.lines.size(), limit));
 
     const std::vector<DiffLine>& lines = hunk.lines;
     std::size_t index = 0;
-    while (index < lines.size()) {
+    while (index < lines.size() && rows.size() < limit) {
         if (lines[index].kind == DiffLineKind::Context) {
             DiffRow row;
             row.left = static_cast<int>(index);
@@ -32,23 +32,10 @@ std::vector<DiffRow> alignedRows(const DiffHunk& hunk) {
         }
         const std::size_t removedCount = addedStart - removedStart;
         const std::size_t addedCount = index - addedStart;
-        const std::size_t paired = std::min(removedCount, addedCount);
-
-        for (std::size_t i = 0; i < paired; ++i) {
-            DiffRow row;
-            row.left = static_cast<int>(removedStart + i);
-            row.right = static_cast<int>(addedStart + i);
-            rows.push_back(row);
-        }
-        for (std::size_t i = paired; i < removedCount; ++i) {
-            DiffRow row;
-            row.left = static_cast<int>(removedStart + i);
-            rows.push_back(row);
-        }
-        for (std::size_t i = paired; i < addedCount; ++i) {
-            DiffRow row;
-            row.right = static_cast<int>(addedStart + i);
-            rows.push_back(row);
+        const auto count = std::min(std::max(removedCount, addedCount), limit - rows.size());
+        for (std::size_t i = 0; i < count; ++i) {
+            rows.push_back({i < removedCount ? static_cast<int>(removedStart + i) : -1,
+                            i < addedCount ? static_cast<int>(addedStart + i) : -1});
         }
     }
     return rows;

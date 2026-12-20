@@ -51,6 +51,7 @@
 #include <QThreadPool>
 
 #include <algorithm>
+#include <optional>
 #include <set>
 #include <QCloseEvent>
 #include <QFileDialog>
@@ -129,52 +130,38 @@ struct DocumentRequest {
     QString compareTarget;
     QString compareLabel;
     bool compareWorkingTree = false;
+    bool loadBinary = false;
 };
 
 DiffView::Document readDocument(RepoSession& session, const DocumentRequest& request) {
     const QString& path = request.path;
     DiffView::Document document;
     document.path = path;
-    std::string bytes;
-    if (request.workingTree && request.staged) {
-        document.diff = session.stagedFileDiff(path);
-        document.staging = DiffView::Staging::Unstage;
-        document.revisionContent = session.indexFileContent(path);
-        document.hasRevision = true;
-        document.contentLabel = QStringLiteral("Index");
-    } else if (request.workingTree) {
-        document.diff = session.workdirFileDiff(path);
-        document.staging = DiffView::Staging::Stage;
-        // The unstaged side can also be thrown away; the staged side cannot (that is
-        // an unstage, and the committed version is what is left).
-        document.offerDiscard = true;
-        if (session.workingFileContent(path, &bytes, nullptr)) {
-            document.workingContent = std::move(bytes);
-            document.hasWorking = true;
-        }
-        document.contentLabel = QStringLiteral("Working tree");
+    if (request.workingTree) {
+        document.diff = request.staged ? session.stagedFileDiff(path) : session.workdirFileDiff(path);
+        document.staging = request.staged ? DiffView::Staging::Unstage : DiffView::Staging::Stage;
+        document.offerDiscard = !request.staged;
+        document.contentLabel = request.staged ? QStringLiteral("Index") : QStringLiteral("Working tree");
     } else if (!request.compareBase.isEmpty()) {
-        if (request.compareWorkingTree) {
-            document.diff = session.workdirFileDiffAgainst(request.compareBase, path);
-            if (session.workingFileContent(path, &bytes, nullptr)) {
-                document.workingContent = std::move(bytes);
-                document.hasWorking = true;
-            }
-        } else {
-            document.diff = session.fileDiffBetween(request.compareBase, request.compareTarget, path);
-            if (session.fileAtRevision(request.compareTarget, path, &bytes, nullptr)) {
-                document.revisionContent = std::move(bytes);
-                document.hasRevision = true;
-            }
-        }
+        document.diff = request.compareWorkingTree
+                            ? session.workdirFileDiffAgainst(request.compareBase, path)
+                            : session.fileDiffBetween(request.compareBase, request.compareTarget, path);
         document.contentLabel = request.compareLabel;
     } else {
         document.diff = session.commitFileDiff(request.commitId, path);
-        if (session.fileAtRevision(request.commitId, path, &bytes, nullptr)) {
-            document.revisionContent = std::move(bytes);
-            document.hasRevision = true;
-        }
         document.contentLabel = request.commitId.left(7);
+    }
+
+    if (document.diff.binary && !request.loadBinary) {
+        document.contentDeferred = true;
+    } else if (request.workingTree && request.staged) {
+        document.revisionContent = session.indexFileContent(path);
+        document.hasRevision = true;
+    } else if (request.workingTree || (!request.compareBase.isEmpty() && request.compareWorkingTree)) {
+        document.hasWorking = session.workingFileContent(path, &document.workingContent, nullptr);
+    } else {
+        const QString& revision = request.compareBase.isEmpty() ? request.commitId : request.compareTarget;
+        document.hasRevision = session.fileAtRevision(revision, path, &document.revisionContent, nullptr);
     }
     return document;
 }
@@ -373,6 +360,13 @@ void MainWindow::wireContext(RepoContext* context) {
                 }
             });
     connect(session, &RepoSession::snapshotReady, this, [this, session] { onSnapshotReady(session); });
+    connect(session, &RepoSession::linkedWorktreesReady, this, [this, session] {
+        if (session == m_session && session != m_branchWriteSession && !writesPending()) {
+            if (const auto snapshot = session->snapshot()) {
+                m_commitModel->setWorktreeWip(session->worktreeWip(snapshot->status));
+            }
+        }
+    });
     connect(model, &CommitModel::loadingChanged, this, [this, context] {
         if (active() == context) {
             updateGraphSkeleton();
@@ -582,9 +576,8 @@ void MainWindow::activateContext(int index) {
     RepoContext* context = active();
     adoptContext(context);
     bindViews();
-    ++m_documentToken;
-    ++m_commitFilesToken;
-    m_documentPending = false;
+    ++m_previewToken;
+    m_preflightRunning = false;
     m_restoreCommit.clear();
     m_restoreWip = false;
     // The diff on screen is the tab being left's. The one coming back shows its own
@@ -592,11 +585,9 @@ void MainWindow::activateContext(int index) {
     const QString shownFile = m_renderedPath;
     const QString shownContext = m_renderedContext;
     const bool shownStaged = m_renderedStaged;
-    m_renderedPath.clear();
-    m_renderedContext.clear();
+    invalidateFileSelection();
     if (m_diffView) {
         m_diffView->clear();
-        m_diffView->setLoading(false);
     }
     if (context->diffPageShown && !shownFile.isEmpty()) {
         showDiffPage();
@@ -608,7 +599,7 @@ void MainWindow::activateContext(int index) {
     }
     rebuildTabBar();
     if (m_commitView) {
-        m_commitView->setBusy(false);
+        m_commitView->setBusy(m_branchWriteSession == m_session);
     }
 
     // A tab restored from the last session carries a path but has no session yet;
@@ -648,7 +639,8 @@ void MainWindow::activateContext(int index) {
     m_visibility.load(settingsPath, repositoryLegacyStoreKey());
     // The first time a context is shown the model has no rows; afterwards it keeps
     // the page it was scrolled to, which is the whole point of tabs.
-    if (!context->primed) {
+    const bool wasPrimed = context->primed;
+    if (!wasPrimed) {
         context->primed = true;
         const bool animateOnOpen = m_commitView->animationsEnabled();
         m_commitView->setAnimationsEnabled(false);
@@ -672,7 +664,7 @@ void MainWindow::activateContext(int index) {
             setPanelsLoading(!context->panelsShown);
         }
     }
-    refreshPanels();
+    refreshPanels(wasPrimed);
     const RepoPaths paths = m_session->paths();
     m_watcher->setRoots(QString::fromStdString(paths.workDir), QString::fromStdString(paths.gitDir),
                         QString::fromStdString(paths.commonDir));
@@ -1781,13 +1773,20 @@ void MainWindow::buildCommitPanel() {
     // Hovering a commit or a label in the graph dims nothing: the dimming followed the
     // pointer across every row it passed and made the graph flicker while reading it.
     // Hovering a branch in the rail still lights its commits.
-    // The list is asking for its prediction; answer before it is shown. git access
-    // lives here, not in the view.
     connect(m_commitView, &CommitGraphView::dropOperationsOpened, this,
             [this](const QString& source, const QString& target) {
-                bool warns = false;
-                const QString text = dropPreviewText(source, target, &warns);
-                m_commitView->setDropPreview(text, warns);
+                if (m_preflightRunning || !m_session->isOpen()) {
+                    m_commitView->setDropPreview({}, false);
+                    return;
+                }
+                requestPreview(source, target, false,
+                    [this, token = ++m_previewToken](const PreviewResult& result) {
+                        if (token == m_previewToken) {
+                            m_commitView->setDropPreview(
+                                result.error.isEmpty() ? describeMergePreview(result.preview) : QString(),
+                                result.preview.available && !result.preview.clean);
+                        }
+                    });
             });
     // The badge flows report the operation once the reader has picked it from the list
     // beside the badge, which is why these go straight to the actions rather than
@@ -1951,6 +1950,14 @@ void MainWindow::buildChangesPanel() {
             [this](const QString& path, int hunkIndex, const QVector<int>& lines) {
                 applyDiscardRequest(path, hunkIndex, lines);
             });
+    connect(m_diffView, &DiffView::contentRequested, this, [this](const QString& path) {
+        if (m_documentPending || path != m_renderedPath) {
+            return;
+        }
+        const bool working = m_diffView->document().staging != DiffView::Staging::None;
+        m_renderedContext.clear();
+        renderFile(path, working, m_renderedStaged);
+    });
     connect(m_diffView, &DiffView::blameRequested, this,
             [this](const QString& path) { showBlameFor(path); });
     connect(m_diffView, &DiffView::commitActivated, this,
@@ -1998,10 +2005,10 @@ bool MainWindow::openRepository(const QString& path) {
     return true;
 }
 
-void MainWindow::refreshPanels() {
-    // Something the session did not do may have moved a ref (another client, the
-    // watcher), so the cached history walk must not be trusted across a refresh.
-    m_session->invalidateCommitWalk();
+void MainWindow::refreshPanels(bool gitState) {
+    if (gitState) {
+        m_session->invalidateCommitWalk();
+    }
     if (!m_asyncReads || !m_session->isOpen()) {
         m_session->primeSnapshot();
         applyPanels();
@@ -2020,7 +2027,7 @@ void MainWindow::onSnapshotReady(RepoSession* session) {
     RepoContext* context = contextOf(session);
     // A background tab's snapshot waits in its session for the switch to it. One
     // retired by a write since is not applied: that write asked for its own.
-    if (!context || context != active() || !m_session->snapshot()) {
+    if (!context || context != active() || session == m_branchWriteSession || !session->snapshot()) {
         return;
     }
     applyPanels();
@@ -2058,6 +2065,7 @@ void MainWindow::updateGraphSkeleton() {
 
 void MainWindow::setAsyncReadsEnabled(bool on) {
     m_asyncReads = on;
+    m_conflictView->setAsyncReadsEnabled(on);
     updateGraphSkeleton();
 }
 
@@ -2085,10 +2093,6 @@ void MainWindow::applyPanels() {
     }
     setPanelsLoading(false);
     refreshRerereActions();
-    // Everything the diff pane was showing may have moved: a fetch, a merge or an
-    // amend all change what a file at a commit looks like.
-    m_renderedPath.clear();
-    m_renderedContext.clear();
     // Recording the state drawn here keeps the focus check from refreshing twice for
     // the same change.
     m_lastFingerprint = repositoryFingerprint();
@@ -2143,7 +2147,7 @@ void MainWindow::applyPanels() {
     const bool anyConflicted =
         std::any_of(changes.begin(), changes.end(),
                     [](const FileChange& change) { return change.kind == ChangeKind::Conflicted; });
-    if (m_conflictView &&
+    if (!m_conflictPageDismissed && m_conflictView &&
         (anyConflicted || info.operation != RepoOperation::None ||
          m_conflictView->hasConflicts() || m_stack->currentIndex() == kConflictsPage)) {
         m_conflictView->reload();
@@ -2176,7 +2180,7 @@ void MainWindow::applyPanels() {
     const bool squashOnPage = squashing &&
                               (m_stack->currentIndex() == kConflictsPage ||
                                (m_conflictView && m_conflictView->hasConflicts()));
-    const bool merging = m_session->mergeInProgress() || rebasing || squashOnPage;
+    const bool merging = anyConflicted || m_session->mergeInProgress() || rebasing || squashOnPage;
     const QString verb = rebasing ? QStringLiteral("rebase")
                                   : (squashOnPage ? QStringLiteral("squash")
                                                   : QStringLiteral("merge"));
@@ -2241,6 +2245,10 @@ void MainWindow::showConflictsPage() {
     // operation with conflicts lands here, so a new operation brings its page up
     // even when the reader closed the previous one.
     m_conflictPageDismissed = false;
+    if (m_asyncReads && !m_session->snapshot()) {
+        m_session->requestSnapshot();
+        return;
+    }
     m_conflictView->reload();
     m_stack->setCurrentIndex(kConflictsPage);
     if (!m_conflictView->hasConflicts()) {
@@ -2276,7 +2284,11 @@ void MainWindow::showWorkingTreeChanges(const std::vector<FileChange>& changes) 
     m_compareTarget.clear();
     m_compareMode = CompareMode::TwoDot;
     m_compareLabel.clear();
+    invalidateFileSelection();
     m_details->showWorkingTree(changes);
+    if (changes.empty()) {
+        m_diffView->clear();
+    }
     m_details->setWorkingTreeBranch(QString::fromStdString(m_session->info().headBranch),
                                     headBranchColor());
     // The Sign switch mirrors `commit.gpgsign`; toggling it writes the config, so
@@ -2541,6 +2553,15 @@ void MainWindow::showCommitColumnMenu(const QPoint& pos) {
     menu.exec(m_commitView->header()->mapToGlobal(pos));
 }
 
+void MainWindow::invalidateFileSelection() {
+    // A previous file or list can still arrive before the next selection has a path.
+    ++m_commitFilesToken;
+    ++m_documentToken;
+    m_documentPending = false;
+    m_renderedPath.clear();
+    m_renderedContext.clear();
+}
+
 void MainWindow::showCommitFiles(const QString& commitId) {
     if (!m_details) {
         return;
@@ -2550,7 +2571,8 @@ void MainWindow::showCommitFiles(const QString& commitId) {
     if (!commit) {
         return;
     }
-    const quint64 token = ++m_commitFilesToken;
+    invalidateFileSelection();
+    const quint64 token = m_commitFilesToken;
     if (!m_asyncReads) {
         showCommitDetails(commitId, readCommitDetails(*m_session, commitId));
         return;
@@ -2578,7 +2600,6 @@ void MainWindow::showCommitDetails(const QString& commitId, const CommitDetails&
     m_details->showCommit(*commit, details.files, details.amendable);
     m_details->setSignatureInfo(details.signature);
     if (details.files.empty()) {
-        m_diffView->setLoading(false);
         m_diffView->clear();
     }
 }
@@ -2642,9 +2663,7 @@ void MainWindow::applyComparison(const QString& baseId, const QString& targetId,
     m_compareMode = mode;
     m_compareLabel = label;
     m_selectedCommitId.clear();
-    // Force a re-render: the same path under the same commit id must re-read the
-    // comparison diff, and the cache key is what tells the viewer it changed.
-    m_renderedPath.clear();
+    invalidateFileSelection();
 
     const std::vector<ChangedFile> files =
         mode == CompareMode::WorkingTree ? m_session->workdirChangedFilesAgainst(baseId)
@@ -2692,9 +2711,22 @@ void MainWindow::showBlameFor(const QString& path) {
         return;
     }
     const QString revision = !m_compareTarget.isEmpty() ? m_compareTarget : m_selectedCommitId;
-    const std::vector<BlameLine> lines = m_session->blame(path, revision);
-    m_diffView->setBlame(lines);
-    setStatus(QStringLiteral("Blame for %1 — %2 line(s)").arg(path).arg(lines.size()));
+    const auto apply = [this, path, token = m_documentToken]
+                       (std::vector<BlameLine> lines) {
+        if (token != m_documentToken || !m_diffView->blameView() ||
+            path != m_diffView->document().path) {
+            return;
+        }
+        setStatus(QStringLiteral("Blame for %1 — %2 line(s)").arg(path).arg(lines.size()));
+        m_diffView->setBlame(std::move(lines));
+    };
+    if (!m_asyncReads) {
+        apply(m_session->blame(path, revision));
+    } else if (!m_documentPending) {
+        m_session->readAsync<std::vector<BlameLine>>(
+            this, [path, revision](RepoSession& session) { return session.blame(path, revision); },
+            apply);
+    }
 }
 
 void MainWindow::showFileHistory(const QString& path) {
@@ -2702,14 +2734,24 @@ void MainWindow::showFileHistory(const QString& path) {
         setStatus(QStringLiteral("Select a file first."));
         return;
     }
-    const std::vector<FileHistoryEntry> entries = m_session->fileHistory(path);
-    FileHistoryDialog dialog(path, entries, this);
-    if (dialog.exec() == QDialog::Accepted) {
-        const QString commit = dialog.selectedCommit();
-        if (!commit.isEmpty()) {
-            selectCommit(commit);
+    const auto showHistory = [this, path, token = m_documentToken]
+                             (std::vector<FileHistoryEntry> entries) {
+        if (token != m_documentToken || path != m_renderedPath) {
+            return;
         }
+        setStatus(QString());
+        FileHistoryDialog dialog(path, entries, this);
+        if (dialog.exec() == QDialog::Accepted && !dialog.selectedCommit().isEmpty()) {
+            selectCommit(dialog.selectedCommit());
+        }
+    };
+    if (!m_asyncReads) {
+        showHistory(m_session->fileHistory(path));
+        return;
     }
+    setStatus(QStringLiteral("Reading history of %1…").arg(path));
+    m_session->readAsync<std::vector<FileHistoryEntry>>(
+        this, [path](RepoSession& session) { return session.fileHistory(path); }, showHistory);
 }
 
 void MainWindow::showReflog() {
@@ -3237,6 +3279,7 @@ void MainWindow::renderFile(const QString& path, bool workingTree, bool staged) 
 
     DocumentRequest request;
     request.path = path;
+    request.loadBinary = m_diffView->fileView() || m_diffView->blameView();
     request.workingTree = workingTree;
     request.staged = staged;
     request.commitId = m_selectedCommitId;
@@ -3259,19 +3302,17 @@ void MainWindow::renderFile(const QString& path, bool workingTree, bool staged) 
         [this, token](DiffView::Document document) {
             if (token == m_documentToken) {
                 m_documentPending = false;
-                showDocument(document);
+                showDocument(std::move(document));
             }
         });
 }
 
-void MainWindow::showDocument(const DiffView::Document& document) {
+void MainWindow::showDocument(DiffView::Document document) {
     m_diffView->setCodec(m_diffCodec);
-    m_diffView->show(document);
-    if (m_diffView->blameView()) {
-        showBlameFor(document.path);
-    }
+    m_diffView->show(std::move(document));
+    const auto& shown = m_diffView->document();
 
-    const FileDiff& diff = document.diff;
+    const FileDiff& diff = shown.diff;
     if (!diff.binary && !diff.hunks.empty()) {
         setStatus(QStringLiteral("%1 · +%2 −%3")
                       .arg(QString::fromStdString(diff.newPath))
@@ -3360,9 +3401,6 @@ void MainWindow::setDiffSplitView(bool on) {
 void MainWindow::setDiffBlameView(bool on) {
     if (m_diffView) {
         m_diffView->setBlameView(on);
-        if (on && !m_renderedPath.isEmpty()) {
-            showBlameFor(m_renderedPath);
-        }
     }
 }
 
@@ -3556,6 +3594,9 @@ bool MainWindow::syncHistoryWithRefs(const RepoInfo& info, const std::vector<Ref
         mix(ref.fullName);
         mix(ref.target);
     }
+    for (const StashEntry& stash : m_stashes) {
+        mix(stash.oid);
+    }
     const bool known = context->historyDigestKnown;
     const bool moved = known && context->historyDigest != digest;
     const bool reloadedSince = context->historyGeneration != m_commitModel->generation();
@@ -3621,12 +3662,12 @@ void MainWindow::restoreSelectionAfterReload() {
 }
 
 void MainWindow::onRepositoryFilesChanged(bool gitState) {
-    if (!m_session->isOpen() || m_syncRunning || m_maintenanceRunning || m_checkoutRunning) {
+    if (!m_session->isOpen() || m_syncRunning || m_maintenanceRunning || m_branchWriteSession == m_session) {
         return;
     }
     // The refresh compares the refs with what the history was read for, and reloads
     // the graph when they moved; a file saved in the work tree changes only the panels.
-    refreshPanels();
+    refreshPanels(gitState);
     setStatus(gitState ? QStringLiteral("Repository changed — refreshed.")
                        : QStringLiteral("Working tree changed — refreshed."));
 }
@@ -3651,10 +3692,17 @@ void MainWindow::runWrite(const QString& what, const std::function<bool(QString*
 void MainWindow::runCheckout(const QString& what, const QString& target,
                              std::function<bool(RepoSession&, QString*)> action,
                              std::function<void()> done) {
+    runBranchWrite(what, QStringLiteral("Checking out %1…").arg(target),
+                   std::move(action), std::move(done));
+}
+
+void MainWindow::runBranchWrite(const QString& what, const QString& progress,
+                                std::function<bool(RepoSession&, QString*)> action,
+                                std::function<void()> done) {
     if (!m_asyncReads) {
         QString error;
         if (!action(*m_session, &error)) {
-            QMessageBox::warning(this, what, error);
+            reportFailure(what, error);
             return;
         }
         refreshHistory();
@@ -3664,18 +3712,18 @@ void MainWindow::runCheckout(const QString& what, const QString& target,
         }
         return;
     }
-    if (m_checkoutRunning) {
-        setStatus(QStringLiteral("A checkout is still running."));
+    if (m_branchWriteSession || m_preflightRunning || writesPending()) {
+        setStatus(QStringLiteral("A branch operation is still running."));
         return;
     }
-    m_checkoutRunning = true;
+    m_branchWriteSession = m_session;
     m_commitView->setBusy(true);
-    setStatus(QStringLiteral("Checking out %1…").arg(target));
+    setStatus(progress);
     struct Outcome {
         bool ok = false;
         QString error;
     };
-    RepoSession* session = m_session;
+    const QPointer<RepoSession> session = m_session;
     session->readAsync<Outcome>(
         this,
         [action = std::move(action)](RepoSession& s) {
@@ -3684,7 +3732,10 @@ void MainWindow::runCheckout(const QString& what, const QString& target,
             return outcome;
         },
         [this, session, what, done = std::move(done)](Outcome outcome) {
-            m_checkoutRunning = false;
+            if (!session || session != m_branchWriteSession) {
+                return;
+            }
+            m_branchWriteSession.clear();
             m_commitView->setBusy(false);
             RepoContext* context = contextOf(session);
             if (!context) {
@@ -3692,11 +3743,15 @@ void MainWindow::runCheckout(const QString& what, const QString& target,
             }
             if (context != active()) {
                 context->commitModel->reset();
+                if (!outcome.ok) {
+                    notify(NotificationLog::Error, what + QStringLiteral(": ") + outcome.error);
+                }
                 return;
             }
             if (!outcome.ok) {
+                refreshPanels();
                 setStatus(QString());
-                QMessageBox::warning(this, what, outcome.error);
+                reportFailure(what, outcome.error);
                 return;
             }
             refreshHistory();
@@ -3758,6 +3813,13 @@ void MainWindow::applyToFiles(const QStringList& paths, StageOp op) {
 void MainWindow::queueWrite(const QString& failureTitle,
                                 std::function<bool(RepoSession&, QString*)> action,
                                 std::function<void(bool)> done) {
+    if (m_branchWriteSession == m_session) {
+        setStatus(QStringLiteral("Wait for the branch operation to finish."));
+        if (done) {
+            done(false);
+        }
+        return;
+    }
     m_writes.push_back({m_session, failureTitle, std::move(action), std::move(done)});
     runNextWrite();
 }
@@ -4412,9 +4474,6 @@ void MainWindow::buildCommands() {
                 return;
             }
             m_diffView->setBlameView(!m_diffView->blameView());
-            if (m_diffView->blameView()) {
-                showBlameFor(m_renderedPath);
-            }
         });
     add(QStringLiteral("history.file-history"),
         QStringLiteral("File History of the Viewed File"), QStringLiteral("History"), {}, {},
@@ -6499,26 +6558,13 @@ void MainWindow::runSelectionOperation(SelectionOperation operation,
         steps.push_back(step);
     }
 
-    bool done = true;
-    runWrite(QStringLiteral("Cannot rewrite the history"),
-             [&](QString* error) {
-                 done = m_session->rewriteHistory(root, steps, error);
-                 return done;
-             },
-             true);
-    if (!done) {
-        return;
-    }
-    if (m_session->rebaseInProgress()) {
-        sweepConflictsAfterOperation(
-            QStringLiteral("%1 conflict(s) while rewriting %2 commit(s)")
-                .arg(m_session->conflicts().size())
-                .arg(steps.size()));
-        return;
-    }
-    setStatus(operation == SelectionOperation::Drop
-                  ? QStringLiteral("Dropped %1 commit(s) from “%2”.").arg(steps.size()).arg(current)
-                  : QStringLiteral("Folded %1 commit(s) on “%2”.").arg(steps.size()).arg(current));
+    const auto success = operation == SelectionOperation::Drop
+        ? QStringLiteral("Dropped %1 commit(s) from “%2”.").arg(steps.size()).arg(current)
+        : QStringLiteral("Folded %1 commit(s) on “%2”.").arg(steps.size()).arg(current);
+    runReplay(QStringLiteral("Cannot rewrite the history"), success,
+              [root, steps = std::move(steps)](RepoSession& session, QString* error) {
+                  return session.rewriteHistory(root, steps, error);
+              });
 }
 
 void MainWindow::whenCommitsAreLoaded(const std::function<void()>& action, int attempt) {
@@ -6705,23 +6751,11 @@ void MainWindow::rewriteCommitInHistory(const QString& commitId, RewriteAction a
         return;
     }
 
-    bool done = true;
-    runWrite(QStringLiteral("Cannot rewrite the history"),
-             [&](QString* error) {
-                 done = m_session->rewriteHistory(base, steps, error);
-                 return done;
-             },
-             true);
-    if (!done) {
-        return;
-    }
-    if (m_session->rebaseInProgress()) {
-        sweepConflictsAfterOperation(
-            QStringLiteral("%1 conflict(s) while rewriting the history").arg(
-                m_session->conflicts().size()));
-        return;
-    }
-    setStatus(QStringLiteral("History rewritten on “%1”.").arg(current));
+    runReplay(QStringLiteral("Cannot rewrite the history"),
+              QStringLiteral("History rewritten on “%1”.").arg(current),
+              [base, steps = std::move(steps)](RepoSession& session, QString* error) {
+                  return session.rewriteHistory(base, steps, error);
+              });
 }
 
 void MainWindow::dropCommitFromHistory(const QString& commitId) {
@@ -6733,39 +6767,15 @@ void MainWindow::dropCommitFromHistory(const QString& commitId) {
         return;
     }
 
-    bool dropped = true;
-    runWrite(QStringLiteral("Cannot drop the commit"),
-             [&](QString* error) {
-                 dropped = m_session->dropCommit(commitId, error);
-                 return dropped;
-             },
-             true);
-    if (!dropped) {
-        return;
-    }
-
-    // A replay that stopped is a conflict, not a failure: the same page a conflicting
-    // rebase lands on, because it is the same operation underneath.
-    if (m_session->rebaseInProgress()) {
-        sweepConflictsAfterOperation(
-            QStringLiteral("%1 conflict(s) from dropping %2").arg(m_session->conflicts().size())
-                .arg(commitId.left(7)));
-        return;
-    }
-    setStatus(QStringLiteral("%1 dropped from “%2”.").arg(commitId.left(7), current));
+    runReplay(QStringLiteral("Cannot drop the commit"),
+              QStringLiteral("%1 dropped from “%2”.").arg(commitId.left(7), current),
+              [commitId](RepoSession& session, QString* error) {
+                  return session.dropCommit(commitId, error);
+              });
 }
 
 void MainWindow::interactiveRebaseFromDrop(const QString& source, const QString& target) {
-    if (!m_session || !m_session->isOpen()) {
-        return;
-    }
-    const QString base = m_session->mergeBase(source, target);
-    if (base.isEmpty()) {
-        setStatus(QStringLiteral("“%1” and “%2” share no commit to rebase from.")
-                      .arg(source, target));
-        return;
-    }
-    interactiveRebaseRange(base, source, target, source);
+    interactiveRebaseRange({}, source, target, source);
 }
 
 void MainWindow::interactiveRebaseFromCommit(const QString& commitId) {
@@ -6774,7 +6784,8 @@ void MainWindow::interactiveRebaseFromCommit(const QString& commitId) {
 
 void MainWindow::interactiveRebaseRange(const QString& base, const QString& tip,
                                         const QString& onto, const QString& branch) {
-    if (!m_session || !m_session->isOpen() || base.isEmpty()) {
+    if (!m_session || !m_session->isOpen() || (base.isEmpty() && onto.isEmpty()) ||
+        m_preflightRunning || m_branchWriteSession) {
         return;
     }
     // An operation already open is not a reason to start another one: git would refuse,
@@ -6788,7 +6799,38 @@ void MainWindow::interactiveRebaseRange(const QString& base, const QString& tip,
         return;
     }
 
-    const std::vector<RebaseCandidate> candidates = m_session->rebaseCandidates(base, tip);
+    struct Plan {
+        QString base;
+        std::vector<RebaseCandidate> candidates;
+    };
+    const auto read = [base, tip, onto](RepoSession& session) {
+        Plan plan;
+        plan.base = base.isEmpty() ? session.mergeBase(tip, onto) : base;
+        if (!plan.base.isEmpty()) {
+            plan.candidates = session.rebaseCandidates(plan.base, tip);
+        }
+        return plan;
+    };
+    const auto edit = [this, tip, onto, branch, token = ++m_previewToken,
+                       generation = m_commitModel->generation()](const Plan& plan) {
+        if (token != m_previewToken || generation != m_commitModel->generation()) {
+            return;
+        }
+        if (plan.base.isEmpty()) {
+            setStatus(QStringLiteral("“%1” and “%2” share no commit to rebase from.").arg(tip, onto));
+            return;
+        }
+        editRebasePlan(plan.base, tip, onto, branch, plan.candidates);
+    };
+    if (m_asyncReads) {
+        m_session->readAsync<Plan>(this, read, edit);
+    } else {
+        edit(read(*m_session));
+    }
+}
+
+void MainWindow::editRebasePlan(const QString& base, const QString& tip, const QString& onto,
+                                const QString& branch, const std::vector<RebaseCandidate>& candidates) {
     if (candidates.empty()) {
         setStatus(QStringLiteral("Nothing to rebase: the range %1..%2 holds no commits.")
                       .arg(base == QLatin1String(kRebaseRoot) ? QStringLiteral("the root")
@@ -6802,7 +6844,7 @@ void MainWindow::interactiveRebaseRange(const QString& base, const QString& tip,
     if (editor.exec() != QDialog::Accepted) {
         return;
     }
-    const std::vector<RewriteStep> steps = editor.steps();
+    auto steps = editor.steps();
     if (steps.empty()) {
         return;
     }
@@ -6815,24 +6857,11 @@ void MainWindow::interactiveRebaseRange(const QString& base, const QString& tip,
         return;
     }
 
-    bool done = true;
-    runWrite(QStringLiteral("Cannot rewrite the history"),
-             [&](QString* error) {
-                 done = m_session->rewriteHistory(base, steps, error, onto, branch);
-                 return done;
-             },
-             true);
-    if (!done) {
-        return;
-    }
-    // A rebase stopped for an `edit` has no conflicts and is still open — that is not a
-    // failure, and the page it lands on is where the reader finishes it.
-    if (m_session->rebaseInProgress()) {
-        sweepConflictsAfterOperation(
-            QStringLiteral("Rebase stopped — %1 conflict(s)").arg(m_session->conflicts().size()));
-        return;
-    }
-    setStatus(QStringLiteral("Rebased %1 commit(s).").arg(steps.size()));
+    const auto success = QStringLiteral("Rebased %1 commit(s).").arg(steps.size());
+    runReplay(QStringLiteral("Cannot rewrite the history"), success,
+              [base, steps = std::move(steps), onto, branch](RepoSession& session, QString* error) {
+                  return session.rewriteHistory(base, steps, error, onto, branch);
+              });
 }
 
 QStringList MainWindow::rebaseEditorForDiagnostics(const QString& base, const QStringList& args) {
@@ -7505,85 +7534,185 @@ void MainWindow::mergeBranchIntoCurrent() {
 
 void MainWindow::mergeBranchInto(const QString& source, const QString& target,
                                  bool preflightShown) {
-    logBadgeFlow(QStringLiteral("window: mergeBranchInto %1 into %2").arg(source, target));
-    // An operation already open is not a reason to start another one. git refuses, the
-    // reader gets a dialog about a rebase they cannot see, and the work actually waiting
-    // for them — the conflicted files on the conflict page — stays hidden behind it.
-    // Take them to that page instead, where the operation they started is asking.
-    if (m_session->isOpen() && (m_session->rebaseInProgress() || m_session->mergeInProgress() ||
-                                m_session->squashInProgress())) {
-        const bool rebasing = m_session->rebaseInProgress();
-        logBadgeFlow(QStringLiteral("window: REFUSED, a %1 is already open")
-                         .arg(rebasing ? QStringLiteral("rebase") : QStringLiteral("merge")));
-        showConflictsPage();
-        refreshPanels();
-        setStatus(QStringLiteral("A %1 is already in progress — finish it or abort it before starting another.")
-                      .arg(rebasing ? QStringLiteral("rebase") : QStringLiteral("merge")));
-        return;
-    }
-
-
-    // Predict the conflicts before switching anything: a reader who changes their
-    // mind leaves the repository exactly as it was. Merging is symmetric, so the
-    // pair can be named in either order. The drop list already showed the prediction,
-    // so the modal is skipped there — the same question twice is a worse answer.
-    if (!preflightShown && !confirmPreflight(source, target)) {
-        setStatus(QStringLiteral("Merge cancelled — conflicts were predicted."));
-        return;
-    }
-
-    const QString current = QString::fromStdString(m_session->info().headBranch);
-    if (current != target) {
-        QString error;
-        if (!m_session->checkoutBranch(target, &error)) {
-            QMessageBox::warning(this, QStringLiteral("Cannot switch to %1").arg(target), error);
-            return;
-        }
-    }
-
-    MergeResult result;
-    QString error;
-    if (!m_session->mergeBranch(source, &result, &error)) {
-        QMessageBox::warning(this, QStringLiteral("Merge failed"), error);
-        return;
-    }
-
-    refreshHistory();
-    refreshPanels();
-
-    switch (result.status) {
-    case MergeStatus::UpToDate:
-        setStatus(QStringLiteral("Already up to date — nothing to merge from %1.").arg(source));
-        break;
-    case MergeStatus::FastForward:
-        setStatus(QStringLiteral("Fast-forwarded %1 to %2.").arg(target, source));
-        break;
-    case MergeStatus::Clean:
-        setStatus(QStringLiteral("Merged %1 into %2 — merge commit created.").arg(source, target));
-        break;
-    case MergeStatus::Conflicted:
-        sweepConflictsAfterOperation(QStringLiteral("%1 conflict(s) from merging %2")
-                                         .arg(result.conflictCount)
-                                         .arg(source));
-        break;
-    }
-
-    // A completed merge may advance the recorded gitlinks. One that stopped on a
-    // conflict has not: the reader finishes it first.
-    if (result.status == MergeStatus::FastForward || result.status == MergeStatus::Clean) {
-        maybeAutoUpdateSubmodules();
-    }
+    integrateBranches(RefOperation::Merge, source, target, preflightShown);
 }
 
-void MainWindow::sweepConflictsAfterOperation(const QString& what) {
-    if (!m_session->isOpen()) {
+void MainWindow::rebaseBranchOnto(const QString& branch, const QString& onto,
+                                  bool preflightShown) {
+    integrateBranches(RefOperation::Rebase, branch, onto, preflightShown);
+}
+
+void MainWindow::squashMergeBranch(const QString& source, const QString& target,
+                                   bool preflightShown) {
+    integrateBranches(RefOperation::Squash, source, target, preflightShown);
+}
+
+void MainWindow::integrateBranches(RefOperation operation, const QString& source,
+                                   const QString& target, bool preflightShown) {
+    if (!m_session->isOpen() || m_branchWriteSession || m_preflightRunning || writesPending()) {
+        setStatus(QStringLiteral("Wait for the current operation to finish."));
+        return;
+    }
+    const bool rebase = operation == RefOperation::Rebase;
+    const bool squash = operation == RefOperation::Squash;
+    const QString verb = rebase ? QStringLiteral("Rebase")
+                                : squash ? QStringLiteral("Squash") : QStringLiteral("Merge");
+    if (m_session->rebaseInProgress() || m_session->mergeInProgress() ||
+        m_session->squashInProgress()) {
+        showConflictsPage();
+        refreshPanels();
+        setStatus(QStringLiteral("An operation is already in progress — finish it or abort it first."));
+        return;
+    }
+    if (!preflightShown && m_preflightEnabled) {
+        const QString ours = rebase ? target : source;
+        const QString theirs = rebase ? source : target;
+        m_preflightRunning = true;
+        setStatus(QStringLiteral("Checking for conflicts…"));
+        requestPreview(ours, theirs, false,
+                       [this, token = ++m_previewToken, operation, source, target, ours, theirs, verb]
+                       (const PreviewResult& result) {
+            if (token != m_previewToken) {
+                return;
+            }
+            const bool confirmed = confirmPreflight(ours, theirs, result);
+            if (token != m_previewToken) {
+                return;
+            }
+            m_preflightRunning = false;
+            if (confirmed) {
+                integrateBranches(operation, source, target, true);
+            } else {
+                setStatus(QStringLiteral("%1 cancelled — conflicts were predicted.").arg(verb));
+            }
+        });
         return;
     }
 
-    const RepoSession::SweepOutcome sweep = m_session->sweepOperationConflicts();
-    refreshHistory();
-    refreshPanels();
+    struct Outcome {
+        QString status;
+        bool updateSubmodules = false;
+        bool conflicted = false;
+        RepoSession::SweepOutcome sweep;
+    };
+    auto outcome = std::make_shared<Outcome>();
+    runBranchWrite(QStringLiteral("%1 failed").arg(verb),
+                   QStringLiteral("%1 · %2 → %3…").arg(verb, source, target),
+        [source, target, rebase, squash, outcome](RepoSession& session, QString* error) {
+            if (!rebase && QString::fromStdString(session.info().headBranch) != target &&
+                !session.checkoutBranch(target, error)) {
+                return false;
+            }
+            if (rebase) {
+                RebaseResult result;
+                if (!session.rebaseOnto(source, target, &result, error)) {
+                    return false;
+                }
+                switch (result.status) {
+                case RebaseStatus::UpToDate:
+                    outcome->status = QStringLiteral("%1 is already based on %2 — nothing to replay.")
+                                          .arg(source, target);
+                    break;
+                case RebaseStatus::Completed:
+                    outcome->updateSubmodules = true;
+                    outcome->status = result.commitsSkipped > 0
+                        ? QStringLiteral("Rebased %1 onto %2 — %3 replayed, %4 already in %2.")
+                              .arg(source, target).arg(result.commitsApplied).arg(result.commitsSkipped)
+                        : QStringLiteral("Rebased %1 onto %2 — %3 commit(s) replayed.")
+                              .arg(source, target).arg(result.commitsApplied);
+                    break;
+                case RebaseStatus::Conflicted:
+                    outcome->conflicted = true;
+                    outcome->status = QStringLiteral("%1 conflict(s) while rebasing %2 onto %3")
+                                          .arg(result.conflictCount).arg(source, target);
+                    break;
+                }
+            } else if (squash) {
+                SquashResult result;
+                if (!session.squashMerge(source, &result, error)) {
+                    return false;
+                }
+                switch (result.status) {
+                case SquashStatus::UpToDate:
+                    outcome->status = QStringLiteral("Already up to date — nothing to squash from %1.").arg(source);
+                    break;
+                case SquashStatus::Staged:
+                    outcome->status = QStringLiteral("Squashed %1 into %2 — changes are staged; commit when ready.")
+                                          .arg(source, target);
+                    break;
+                case SquashStatus::Conflicted:
+                    outcome->conflicted = true;
+                    outcome->status = QStringLiteral("%1 conflict(s) from squashing %2")
+                                          .arg(result.conflictCount).arg(source);
+                    break;
+                }
+            } else {
+                MergeResult result;
+                if (!session.mergeBranch(source, &result, error)) {
+                    return false;
+                }
+                switch (result.status) {
+                case MergeStatus::UpToDate:
+                    outcome->status = QStringLiteral("Already up to date — nothing to merge from %1.").arg(source);
+                    break;
+                case MergeStatus::FastForward:
+                    outcome->updateSubmodules = true;
+                    outcome->status = QStringLiteral("Fast-forwarded %1 to %2.").arg(target, source);
+                    break;
+                case MergeStatus::Clean:
+                    outcome->updateSubmodules = true;
+                    outcome->status = QStringLiteral("Merged %1 into %2 — merge commit created.").arg(source, target);
+                    break;
+                case MergeStatus::Conflicted:
+                    outcome->conflicted = true;
+                    outcome->status = QStringLiteral("%1 conflict(s) from merging %2")
+                                          .arg(result.conflictCount).arg(source);
+                    break;
+                }
+            }
+            if (outcome->conflicted) {
+                outcome->sweep = session.sweepOperationConflicts();
+            }
+            return true;
+        },
+        [this, outcome] {
+            if (outcome->conflicted) {
+                reportSweep(outcome->status, outcome->sweep);
+            } else {
+                setStatus(outcome->status);
+            }
+            if (outcome->updateSubmodules) {
+                maybeAutoUpdateSubmodules();
+            }
+        });
+}
 
+void MainWindow::runReplay(const QString& failure, const QString& success,
+                            std::function<bool(RepoSession&, QString*)> action) {
+    auto stopped = std::make_shared<std::optional<RepoSession::SweepOutcome>>();
+    runBranchWrite(failure, QStringLiteral("Replaying commits…"),
+        [action = std::move(action), stopped](RepoSession& session, QString* error) {
+            if (!action(session, error)) {
+                return false;
+            }
+            if (session.rebaseInProgress()) {
+                *stopped = session.sweepOperationConflicts();
+            }
+            return true;
+        },
+        [this, success, stopped] {
+            if (*stopped) {
+                reportSweep(QStringLiteral("Rebase stopped"), **stopped);
+            } else {
+                setStatus(success);
+            }
+        });
+}
+
+void MainWindow::reportSweep(const QString& what, const RepoSession::SweepOutcome& sweep) {
+    if (!sweep.error.isEmpty()) {
+        notify(NotificationLog::Error, sweep.error);
+    }
     if (sweep.finished) {
         setStatus(QStringLiteral("%1 — %2 disagreement(s) settled automatically, nothing left.")
                       .arg(what)
@@ -7595,6 +7724,9 @@ void MainWindow::sweepConflictsAfterOperation(const QString& what) {
     }
 
     if (sweep.needsAPerson) {
+        if (m_conflictPageDismissed) {
+            showConflictsPage();
+        }
         QStringList parts;
         if (!sweep.autoStaged.isEmpty()) {
             parts << QStringLiteral("%1 settled automatically").arg(sweep.autoStaged.join(QStringLiteral(", ")));
@@ -8347,130 +8479,6 @@ QStringList MainWindow::commitPanelForDiagnostics(const QStringList& paths, cons
     return report;
 }
 
-void MainWindow::rebaseBranchOnto(const QString& branch, const QString& onto,
-                                  bool preflightShown) {
-    logBadgeFlow(QStringLiteral("window: rebaseBranchOnto %1 onto %2").arg(branch, onto));
-    // An operation already open is not a reason to start another one. git refuses, the
-    // reader gets a dialog about a rebase they cannot see, and the work actually waiting
-    // for them — the conflicted files on the conflict page — stays hidden behind it.
-    // Take them to that page instead, where the operation they started is asking.
-    if (m_session->isOpen() && (m_session->rebaseInProgress() || m_session->mergeInProgress() ||
-                                m_session->squashInProgress())) {
-        const bool rebasing = m_session->rebaseInProgress();
-        showConflictsPage();
-        refreshPanels();
-        setStatus(QStringLiteral("A %1 is already in progress — finish it or abort it before starting another.")
-                      .arg(rebasing ? QStringLiteral("rebase") : QStringLiteral("merge")));
-        return;
-    }
-
-
-    // A rebase replays `branch` onto `onto`; the conflicts it would meet are the
-    // ones merging the two would, so merge-tree predicts them without replaying. The
-    // drop list already showed the prediction, so the modal is skipped there.
-    if (!preflightShown && !confirmPreflight(onto, branch)) {
-        setStatus(QStringLiteral("Rebase cancelled — conflicts were predicted."));
-        return;
-    }
-
-    RebaseResult result;
-    QString error;
-    if (!m_session->rebaseOnto(branch, onto, &result, &error)) {
-        QMessageBox::warning(this, QStringLiteral("Rebase failed"), error);
-        return;
-    }
-
-    refreshHistory();
-    refreshPanels();
-
-    switch (result.status) {
-    case RebaseStatus::UpToDate:
-        setStatus(QStringLiteral("%1 is already based on %2 — nothing to replay.")
-                      .arg(branch, onto));
-        break;
-    case RebaseStatus::Completed:
-        if (result.commitsSkipped > 0) {
-            setStatus(QStringLiteral("Rebased %1 onto %2 — %3 replayed, %4 already in %2.")
-                          .arg(branch, onto)
-                          .arg(result.commitsApplied)
-                          .arg(result.commitsSkipped));
-        } else {
-            setStatus(QStringLiteral("Rebased %1 onto %2 — %3 commit(s) replayed.")
-                          .arg(branch, onto)
-                          .arg(result.commitsApplied));
-        }
-        break;
-    case RebaseStatus::Conflicted:
-        sweepConflictsAfterOperation(QStringLiteral("%1 conflict(s) while rebasing %2 onto %3")
-                                         .arg(result.conflictCount)
-                                         .arg(branch, onto));
-        break;
-    }
-
-    // A completed rebase may check out commits that record other submodule pointers.
-    if (result.status == RebaseStatus::Completed) {
-        maybeAutoUpdateSubmodules();
-    }
-}
-
-void MainWindow::squashMergeBranch(const QString& source, const QString& target,
-                                   bool preflightShown) {
-    logBadgeFlow(QStringLiteral("window: squashMergeBranch %1 into %2").arg(source, target));
-    if (!m_session->isOpen()) {
-        return;
-    }
-    if (m_session->rebaseInProgress() || m_session->mergeInProgress() ||
-        m_session->squashInProgress()) {
-        const bool rebasing = m_session->rebaseInProgress();
-        showConflictsPage();
-        refreshPanels();
-        setStatus(QStringLiteral("A %1 is already in progress — finish it or abort it before starting another.")
-                      .arg(rebasing ? QStringLiteral("rebase") : QStringLiteral("operation")));
-        return;
-    }
-
-    // A squash meets exactly the conflicts a merge would, so the same prediction applies.
-    if (!preflightShown && !confirmPreflight(source, target)) {
-        setStatus(QStringLiteral("Squash cancelled — conflicts were predicted."));
-        return;
-    }
-
-    const QString current = QString::fromStdString(m_session->info().headBranch);
-    if (current != target) {
-        QString error;
-        if (!m_session->checkoutBranch(target, &error)) {
-            QMessageBox::warning(this, QStringLiteral("Cannot switch to %1").arg(target), error);
-            return;
-        }
-    }
-
-    SquashResult result;
-    QString error;
-    if (!m_session->squashMerge(source, &result, &error)) {
-        QMessageBox::warning(this, QStringLiteral("Squash failed"), error);
-        return;
-    }
-
-    refreshHistory();
-    refreshPanels();
-
-    switch (result.status) {
-    case SquashStatus::UpToDate:
-        setStatus(QStringLiteral("Already up to date — nothing to squash from %1.").arg(source));
-        break;
-    case SquashStatus::Staged:
-        // Deliberately no commit: a squash stages the result and lets the
-        // reader write the message. The changes are in the commit panel.
-        setStatus(QStringLiteral("Squashed %1 into %2 — changes are staged; commit when ready.")
-                      .arg(source, target));
-        break;
-    case SquashStatus::Conflicted:
-        sweepConflictsAfterOperation(
-            QStringLiteral("%1 conflict(s) from squashing %2").arg(result.conflictCount).arg(source));
-        break;
-    }
-}
-
 void MainWindow::squashMergeIntoCurrent() {
     if (!m_session->isOpen()) {
         return;
@@ -8528,15 +8536,9 @@ void MainWindow::onRefDroppedOnRef(RefModel::DraggedRef source, QString target) 
     // the user wants to act on, and the menu only supplies the verb. A modal
     // dialog in the middle of the window loses that connection.
     QMenu menu(this);
-    // The same prediction the badge list shows: dropping here and dropping on the
-    // badge must not tell the reader different things.
-    bool warns = false;
-    const QString preview = dropPreviewText(source.shortName, target, &warns);
-    if (!preview.isEmpty()) {
-        QAction* note = menu.addAction(preview);
-        note->setEnabled(false);
-        menu.addSeparator();
-    }
+    auto* note = menu.addAction(QStringLiteral("Checking for conflicts…"));
+    note->setEnabled(false);
+    auto* separator = menu.addSeparator();
     const auto merge =
         menu.addAction(QStringLiteral("Merge %1 into %2").arg(source.shortName, target));
     const auto rebase =
@@ -8545,17 +8547,34 @@ void MainWindow::onRefDroppedOnRef(RefModel::DraggedRef source, QString target) 
         menu.addAction(QStringLiteral("Squash %1 into %2").arg(source.shortName, target));
     const auto interactive =
         menu.addAction(QStringLiteral("Interactive Rebase %1 onto %2").arg(source.shortName, target));
-    const QString interactiveBase = m_session->mergeBase(source.shortName, target);
-    interactive->setEnabled(!interactiveBase.isEmpty());
-    if (interactiveBase.isEmpty()) {
-        interactive->setToolTip(QStringLiteral("%1 and %2 share no commit to rebase from")
-                                    .arg(source.shortName, target));
+    for (QAction* action : {merge, rebase, squash, interactive}) {
+        action->setEnabled(false);
     }
+    const QPointer<RepoSession> session = m_session;
+    requestPreview(source.shortName, target, true, [=, guard = QPointer<QMenu>(&menu)](const PreviewResult& result) {
+        if (!guard) {
+            return;
+        }
+        note->setVisible(result.error.isEmpty());
+        separator->setVisible(result.error.isEmpty());
+        if (result.error.isEmpty()) {
+            note->setText(describeMergePreview(result.preview));
+        }
+        merge->setEnabled(true);
+        rebase->setEnabled(true);
+        squash->setEnabled(true);
+        interactive->setData(result.base);
+        interactive->setEnabled(!result.base.isEmpty());
+        if (result.base.isEmpty()) {
+            interactive->setToolTip(QStringLiteral("%1 and %2 share no commit to rebase from")
+                                        .arg(source.shortName, target));
+        }
+    });
     menu.addSeparator();
     const auto checkout = menu.addAction(QStringLiteral("Check out %1").arg(target));
 
     QAction* chosen = menu.exec(dropMenuPosition());
-    if (!chosen) {
+    if (!chosen || session != m_session) {
         return;
     }
     if (chosen == merge) {
@@ -8565,7 +8584,7 @@ void MainWindow::onRefDroppedOnRef(RefModel::DraggedRef source, QString target) 
     } else if (chosen == squash) {
         squashMergeBranch(source.shortName, target, true);
     } else if (chosen == interactive) {
-        interactiveRebaseRange(interactiveBase, source.shortName, target, source.shortName);
+        interactiveRebaseRange(interactive->data().toString(), source.shortName, target, source.shortName);
     } else if (chosen == checkout) {
         checkoutLocalBranch(target);
     }
@@ -9039,9 +9058,26 @@ void MainWindow::checkConflictsWithBase(bool silent) {
     if (!m_session || !m_session->isOpen()) {
         return;
     }
-    QString base;
-    QString error;
-    const MergePreview preview = m_session->previewAgainstBase(&base, &error);
+    const auto read = [](RepoSession& session) {
+        PreviewResult result;
+        result.preview = session.previewAgainstBase(&result.base, &result.error);
+        return result;
+    };
+    if (!m_asyncReads) {
+        showBasePreview(read(*m_session), silent);
+        return;
+    }
+    m_session->readAsync<PreviewResult>(
+        this, read, [this, session = QPointer<RepoSession>(m_session), silent,
+                     generation = m_commitModel->generation()](const PreviewResult& result) {
+            if (session == m_session && generation == m_commitModel->generation()) {
+                showBasePreview(result, silent);
+            }
+        });
+}
+
+void MainWindow::showBasePreview(const PreviewResult& result, bool silent) {
+    const auto& [preview, error, base] = result;
     if (!error.isEmpty() || base.isEmpty()) {
         // No base to measure against is not a conflict; say nothing when the check
         // ran on its own.
@@ -9375,9 +9411,6 @@ void MainWindow::onExternalToolFinished(bool ok, const QString& output, const QS
         // A merge tool writes a resolution into the working tree; the panels and the
         // conflict page have to re-read before the reader touches them again.
         refreshPanels();
-        if (m_conflictView && m_session && m_session->isOpen()) {
-            m_conflictView->reload();
-        }
     }
     if (!ok) {
         reportFailure(QStringLiteral("External tool failed"), output.trimmed());
@@ -10156,12 +10189,27 @@ void MainWindow::onSubmodulesUpdated(bool ok, const QString& output) {
     notify(NotificationLog::Success, QStringLiteral("Submodules updated."));
 }
 
-bool MainWindow::confirmPreflight(const QString& ours, const QString& theirs) {
-    if (!m_preflightEnabled || !m_session || !m_session->isOpen()) {
-        return true;
+void MainWindow::requestPreview(const QString& source, const QString& target, bool withBase,
+                                std::function<void(const PreviewResult&)> done) {
+    auto read = [source, target, withBase](RepoSession& session) {
+        PreviewResult result;
+        result.preview = session.previewMerge(source, target, &result.error);
+        if (withBase) {
+            result.base = session.mergeBase(source, target);
+        }
+        return result;
+    };
+    if (m_asyncReads) {
+        m_session->readAsync<PreviewResult>(this, read, std::move(done));
+    } else {
+        done(read(*m_session));
     }
-    QString error;
-    const MergePreview preview = m_session->previewMerge(ours, theirs, &error);
+}
+
+bool MainWindow::confirmPreflight(const QString& ours, const QString& theirs,
+                                  const PreviewResult& result) {
+    const auto& preview = result.preview;
+    const auto& error = result.error;
     if (!error.isEmpty()) {
         // The prediction failed, not the operation: say so and let it run rather
         // than block work behind a check that was only ever advisory.
@@ -10186,24 +10234,6 @@ bool MainWindow::confirmPreflight(const QString& ours, const QString& theirs) {
                       .arg(ours, theirs)
                       .arg(names.size())
                       .arg(listed));
-}
-
-QString MainWindow::dropPreviewText(const QString& source, const QString& target,
-                                    bool* warns) const {
-    if (!m_session || !m_session->isOpen()) {
-        return QString();
-    }
-    QString error;
-    const MergePreview preview = m_session->previewMerge(source, target, &error);
-    // A prediction that could not be made says nothing rather than something wrong:
-    // the list must not claim "no conflicts" when the check itself failed.
-    if (!error.isEmpty()) {
-        return QString();
-    }
-    if (warns) {
-        *warns = preview.available && !preview.clean;
-    }
-    return describeMergePreview(preview);
 }
 
 void MainWindow::refreshRerereActions() {
@@ -10977,9 +11007,7 @@ QStringList MainWindow::conflictForDiagnostics(const QString& action, const QStr
         return report;
     }
 
-    // Load the page only when it has nothing yet: reload() re-selects the first
-    // file and resets every choice, and a headless run makes several calls in a
-    // row. The window reloads on its own when the repository changes.
+    // A headless run can make several calls on the same loaded file.
     if (m_conflictView->conflictCount() == 0) {
         m_conflictView->reload();
     }

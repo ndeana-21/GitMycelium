@@ -256,6 +256,9 @@ private:
     RepoSession* m_session = nullptr;
     QVector<CommitInfo> m_rows;
     GraphLayout m_graph;
+    quint64 m_layoutRevision = 0;
+    bool m_layoutRunning = false;
+    void requestRelayout();
     int m_wipCount = 0;
     int m_currentWipRow = -1;
     std::vector<WorktreeWip> m_wipInfo;

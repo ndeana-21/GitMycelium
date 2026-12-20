@@ -173,8 +173,11 @@ const char* graphNodeTypeName(GraphNodeType type);
 class GraphLayout {
 public:
     void reset();
-    void setCommits(const std::vector<CommitInfo>& commits);
-    void append(const std::vector<CommitInfo>& commits);
+    void setCommits(std::vector<CommitInfo> commits);
+    int rowOf(const Oid& id) const;
+    /// Shares the loaded commits but starts with fresh lane state for a worker.
+    GraphLayout forRelayout() const;
+    void append(std::vector<CommitInfo> commits);
 
     /// Colour index to use for the branch tip at a given commit. Without this
     /// the graph would invent a colour per lane, and a branch's line would not
@@ -197,13 +200,11 @@ public:
     bool empty() const { return m_nodes.empty(); }
     const GraphNode& node(std::size_t index) const { return m_nodes.at(index); }
     int laneCount() const { return m_laneCount; }
-    const std::vector<CommitInfo>& commits() const { return m_commits; }
 
 private:
     void rebuild();
-    /// Lays out rows `[from, to)` continuing from the live-lane state the last
-    /// laid-out row left behind, appending to m_nodes.
-    void processRows(std::size_t from, std::size_t to);
+    /// Continues from the live lanes of the previous page.
+    void processRows(const std::vector<CommitInfo>& page);
     /// Builds the natural-lane -> display-lane order from lane importance and
     /// applies it. When it leaves every lane that already existed where it was,
     /// only rows from `firstNewRow` are remapped; a change remaps every row.
@@ -211,7 +212,9 @@ private:
     int freeColor(const std::vector<int>& laneColors) const;
     LaneSet liveLanes() const;
 
-    std::vector<CommitInfo> m_commits;
+    using Commits = std::vector<CommitInfo>;
+    // A worker can read the existing pages while the view appends a new one.
+    std::vector<std::shared_ptr<const Commits>> m_pages;
     std::vector<GraphNode> m_nodes;
     std::unordered_map<std::string, int> m_tipColors;
     std::unordered_map<std::string, int> m_tipPriority;
@@ -228,7 +231,6 @@ private:
     /// Parent oid -> the edges born before it loaded, waiting for its row.
     std::unordered_map<std::string, std::vector<std::pair<std::size_t, std::size_t>>>
         m_pendingEdges;
-    bool m_walkReady = false;
 
     std::vector<int> m_laneOrder;
     std::vector<int> m_laneOrderInv;

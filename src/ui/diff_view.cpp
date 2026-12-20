@@ -322,8 +322,11 @@ void DiffView::buildUi() {
             m_split = false;
             m_blame = true;
             m_pages->setCurrentWidget(m_text);
+            const bool requestBlame = !m_document.contentDeferred;
             rebuild();
-            emit blameRequested(m_document.path);
+            if (requestBlame) {
+                emit blameRequested(m_document.path);
+            }
         }
     });
     connect(m_wrapMode, &QToolButton::toggled, this, [this](bool on) { setWrap(on); });
@@ -377,10 +380,11 @@ void DiffView::setBlameView(bool on) {
     }
 }
 
-void DiffView::setBlame(const std::vector<BlameLine>& lines) {
+void DiffView::setBlame(std::vector<BlameLine> lines) {
     m_blameByLine.clear();
-    for (const BlameLine& line : lines) {
-        m_blameByLine.insert(line.finalLine, line);
+    m_blameByLine.reserve(lines.size());
+    for (BlameLine& line : lines) {
+        m_blameByLine.insert(line.finalLine, std::move(line));
     }
     if (m_blame) {
         rebuild();
@@ -433,11 +437,16 @@ void DiffView::requestLineDiscard(int hunkIndex, int lineIndex) {
     emitDiscard(hunkIndex, {lineIndex});
 }
 
-void DiffView::show(const Document& document) {
+void DiffView::show(Document document) {
     m_skeleton->setActive(false);
-    m_document = document;
+    m_blameByLine.clear();
+    m_document = std::move(document);
     m_currentHunk = -1;
+    const bool requestBlame = m_blame && !m_document.contentDeferred;
     rebuild();
+    if (requestBlame) {
+        emit blameRequested(m_document.path);
+    }
 }
 
 void DiffView::resizeEvent(QResizeEvent* event) {
@@ -470,6 +479,8 @@ void DiffView::fitToolbar() {
 }
 
 void DiffView::clear() {
+    m_skeleton->setActive(false);
+    m_blameByLine.clear();
     m_document = Document{};
     m_hunkHeaders.clear();
     m_currentHunk = -1;
@@ -501,27 +512,34 @@ void DiffView::rebuild() {
         return;
     }
 
-    const std::string& probe = m_document.hasRevision ? m_document.revisionContent
-                                                      : m_document.workingContent;
-    const QString detected = TextEncoding::detect(probe, m_document.hasWorking
-                                                            ? QString()
-                                                            : QStringLiteral("UTF-8"));
-    // On Auto the picker shows what the bytes turned out to be rather than the word
-    // "Auto": an encoding the reader never chose is still one they need to be able
-    // to see, and it is the answer to "why does this file look like that".
-    if (m_codec.isEmpty()) {
-        const int shown = m_encoding->findData(detected);
-        if (shown >= 0 && shown != m_encoding->currentIndex()) {
-            const QSignalBlocker blocker(m_encoding);
-            m_encoding->setCurrentIndex(shown);
-        }
+    if (m_document.contentDeferred && (m_fileView || m_blame)) {
+        emit contentRequested(m_document.path);
+        return;
     }
-    m_encoding->setToolTip(m_codec.isEmpty() ? QStringLiteral("Detected as %1").arg(detected)
-                                             : QStringLiteral("Read as %1").arg(m_codec));
+    m_encoding->setEnabled(!m_document.contentDeferred);
+    if (!m_document.contentDeferred) {
+        const std::string& probe = m_document.hasRevision ? m_document.revisionContent
+                                                          : m_document.workingContent;
+        const QString detected = TextEncoding::detect(probe, m_document.hasWorking
+                                                                ? QString()
+                                                                : QStringLiteral("UTF-8"));
+        // On Auto the picker shows what the bytes turned out to be rather than the word
+        // "Auto": an encoding the reader never chose is still one they need to be able
+        // to see, and it is the answer to "why does this file look like that".
+        if (m_codec.isEmpty()) {
+            const int shown = m_encoding->findData(detected);
+            if (shown >= 0 && shown != m_encoding->currentIndex()) {
+                const QSignalBlocker blocker(m_encoding);
+                m_encoding->setCurrentIndex(shown);
+            }
+        }
+        m_encoding->setToolTip(m_codec.isEmpty() ? QStringLiteral("Detected as %1").arg(detected)
+                                                 : QStringLiteral("Read as %1").arg(m_codec));
+    }
 
     m_pathLabel->setFullText(m_document.path);
 
-    m_fileMode->setEnabled(m_document.hasRevision || m_document.hasWorking);
+    m_fileMode->setEnabled(m_document.contentDeferred || m_document.hasRevision || m_document.hasWorking);
     m_splitMode->setEnabled(!m_fileView);
     const bool navigating = !m_fileView && !m_split && !m_document.diff.hunks.empty();
     m_previous->setEnabled(navigating);
@@ -575,7 +593,6 @@ void DiffView::rebuild() {
 
     m_pages->setCurrentWidget(m_text);
     m_lineMapRight.clear();
-    m_text->setHtml(renderDiff());
     if (m_document.diff.binary) {
         showMessage(QStringLiteral("Binary file — no line diff available."));
         return;
@@ -584,8 +601,8 @@ void DiffView::rebuild() {
         showMessage(QStringLiteral("No changes."));
         return;
     }
+    m_text->setHtml(renderDiff());
     updateMinimap();
-    Q_UNUSED(probe);
 }
 
 void DiffView::showMessage(const QString& html) {
@@ -619,6 +636,7 @@ void DiffView::updateHunkHeaders() {
 QString DiffView::renderDiff() {
     QString html = preStyle();
     int emitted = 0;
+    bool truncated = false;
     m_lineMap.clear();
 
     const Language language = languageForPath(m_document.path);
@@ -631,6 +649,7 @@ QString DiffView::renderDiff() {
 
     for (std::size_t hi = 0; hi < m_document.diff.hunks.size(); ++hi) {
         if (emitted >= kMaxLines) {
+            truncated = true;
             break;
         }
         const DiffHunk& hunk = m_document.diff.hunks[hi];
@@ -661,16 +680,20 @@ QString DiffView::renderDiff() {
         // same alignment the side-by-side view is built from, so the two modes cannot
         // disagree about what changed.
         const std::vector<DiffLine>& lines = hunk.lines;
-        std::vector<int> partner(lines.size(), -1);
-        for (const DiffRow& row : alignedRows(hunk)) {
-            if (row.left >= 0 && row.right >= 0) {
-                partner[static_cast<std::size_t>(row.left)] = row.right;
-                partner[static_cast<std::size_t>(row.right)] = row.left;
+        const std::size_t visible = std::min(lines.size(), static_cast<std::size_t>(kMaxLines - emitted));
+        truncated = visible < lines.size();
+        std::vector<int> partner(visible, -1);
+        for (const DiffRow& row : alignedRows(hunk, visible)) {
+            if (row.left >= 0 && static_cast<std::size_t>(row.left) < visible) {
+                partner[row.left] = row.right;
+            }
+            if (row.right >= 0 && static_cast<std::size_t>(row.right) < visible) {
+                partner[row.right] = row.left;
             }
         }
 
         std::size_t index = 0;
-        while (index < lines.size() && emitted < kMaxLines) {
+        while (index < visible) {
             if (lines[index].kind == DiffLineKind::Context) {
                 const QString text = renderHighlightedLine(decodeBytes(lines[index].text), language, state);
                 html += lineGutter(lines[index].oldLine, lines[index].newLine) + text + QLatin1Char('\n');
@@ -681,11 +704,11 @@ QString DiffView::renderDiff() {
             }
 
             const std::size_t removedStart = index;
-            while (index < lines.size() && lines[index].kind == DiffLineKind::Removed) {
+            while (index < visible && lines[index].kind == DiffLineKind::Removed) {
                 ++index;
             }
             const std::size_t addedStart = index;
-            while (index < lines.size() && lines[index].kind == DiffLineKind::Added) {
+            while (index < visible && lines[index].kind == DiffLineKind::Added) {
                 ++index;
             }
             const std::size_t removedCount = addedStart - removedStart;
@@ -714,7 +737,7 @@ QString DiffView::renderDiff() {
                 m_lineMap.push_back({static_cast<int>(hi), static_cast<int>(at)});
                 ++emitted;
             }
-            for (std::size_t i = 0; i < addedCount && emitted < kMaxLines; ++i) {
+            for (std::size_t i = 0; i < addedCount; ++i) {
                 const std::size_t at = addedStart + i;
                 const DiffLine& line = lines[at];
                 const QString text = decodeBytes(line.text);
@@ -738,7 +761,7 @@ QString DiffView::renderDiff() {
         }
     }
 
-    if (emitted >= kMaxLines) {
+    if (truncated) {
         html += QStringLiteral("<span style=\"color:%1\">… diff truncated at %2 lines</span>\n")
                     .arg(theme::textDim().name())
                     .arg(kMaxLines);
@@ -799,8 +822,10 @@ QString DiffView::renderSplit(bool left) {
                                                                    : QStringLiteral("Unstage hunk");
 
     int emitted = 0;
+    bool truncated = false;
     for (std::size_t hi = 0; hi < m_document.diff.hunks.size(); ++hi) {
         if (emitted >= kMaxLines) {
+            truncated = true;
             break;
         }
         const DiffHunk& hunk = m_document.diff.hunks[hi];
@@ -823,8 +848,9 @@ QString DiffView::renderSplit(bool left) {
         map.push_back({static_cast<int>(hi), -1});
 
         HighlightState state;
-        for (const DiffRow& row : alignedRows(hunk)) {
+        for (const DiffRow& row : alignedRows(hunk, kMaxLines - emitted + 1)) {
             if (emitted >= kMaxLines) {
+                truncated = true;
                 break;
             }
             const int index = left ? row.left : row.right;
@@ -870,7 +896,7 @@ QString DiffView::renderSplit(bool left) {
         }
     }
 
-    if (emitted >= kMaxLines) {
+    if (truncated) {
         html += QStringLiteral("<span style=\"color:%1\">… diff truncated at %2 lines</span>\n")
                     .arg(theme::textDim().name())
                     .arg(kMaxLines);

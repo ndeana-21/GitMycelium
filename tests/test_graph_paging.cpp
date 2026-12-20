@@ -7,12 +7,13 @@
 /// on a large monorepo a minute and a half of a stuttering window every time it was
 /// opened.
 
+#include "git/cli.h"
 #include "model/commit_model.h"
 #include "repo/repo_session.h"
 #include "ui/commit_graph_view.h"
 #include "ui/main_window.h"
 
-#include <QDragMoveEvent>
+#include "drag_move.h"
 #include <QFile>
 #include <QHeaderView>
 #include <QMimeData>
@@ -79,6 +80,7 @@ private slots:
 
     void anIdleViewHoldsOnePageAndScrollingLoadsTheRest();
     void aCommitRefreshesTheGraphInPlace();
+    void theLatestFocusWinsWhileAPageIsLoading();
     void aDragAtTheEdgeScrollsTheGraph();
     void aGearAtTheEndOfTheHeadingsPicksTheColumns();
 
@@ -137,6 +139,37 @@ void GraphPagingTest::aCommitRefreshesTheGraphInPlace() {
     QCOMPARE(QString::fromStdString(model->commitAt(target + 1)->id), selected);
 }
 
+void GraphPagingTest::theLatestFocusWinsWhileAPageIsLoading() {
+    const auto dir = m_dir->path().toStdString();
+    for (const std::string branch : {"a", "b"}) {
+        QVERIFY(runGit({"checkout", "-qb", branch, "main~50"}, dir).exitCode == 0);
+        QVERIFY(runGit({"commit", "-q", "--allow-empty", "-m", branch}, dir).exitCode == 0);
+    }
+    QVERIFY(runGit({"checkout", "-q", "main"}, dir).exitCode == 0);
+    RepoSession session;
+    QVERIFY(session.open(m_dir->path()));
+    CommitModel model(&session);
+    model.reset();
+    QTRY_VERIFY(!model.isLoading());
+    model.fetchMore({});
+    QTRY_COMPARE(model.realRowCount(), 1000);
+    const int a = model.rowForCommit(QString::fromStdString(runGit({"rev-parse", "a"}, dir).out).trimmed());
+    const int b = model.rowForCommit(QString::fromStdString(runGit({"rev-parse", "b"}, dir).out).trimmed());
+    QVERIFY(a >= 0 && b >= 0);
+    const auto firstIsLeft = [&] { return model.graphNodeAt(a)->lane < model.graphNodeAt(b)->lane; };
+    const bool before = firstIsLeft();
+    const QString first = before ? "a" : "b";
+    const QString last = before ? "b" : "a";
+    model.setFocusedBranch(first);
+    model.setFocusedBranch(last);
+    QCOMPARE(firstIsLeft(), before);
+    model.fetchMore({});
+    QTRY_COMPARE(model.realRowCount(), 1500);
+    QTRY_COMPARE(firstIsLeft(), !before);
+    QVERIFY(model.graphNodeAt(1499));
+    QCOMPARE(model.rowForCommit(QString::fromStdString(model.commitAt(1499)->id)), 1499);
+}
+
 void GraphPagingTest::aDragAtTheEdgeScrollsTheGraph() {
     RepoSession session;
     QVERIFY(session.open(m_dir->path()));
@@ -158,23 +191,20 @@ void GraphPagingTest::aDragAtTheEdgeScrollsTheGraph() {
 
     QMimeData mime;
     mime.setData(QStringLiteral("application/x-gitmycelium-commits"), "0000000");
-    QDragMoveEvent nearBottom(QPoint(view.viewport()->width() / 2, height - 3), Qt::CopyAction,
-                              &mime, Qt::LeftButton, Qt::NoModifier);
+    auto nearBottom = dragMove(QPoint(view.viewport()->width() / 2, height - 3), Qt::CopyAction, &mime);
     view.move(&nearBottom);
     QScrollBar* bar = view.verticalScrollBar();
     QTRY_VERIFY(bar->value() > 0);
 
     // Back in the middle the graph stays where it got to.
-    QDragMoveEvent middle(QPoint(view.viewport()->width() / 2, height / 2), Qt::CopyAction,
-                          &mime, Qt::LeftButton, Qt::NoModifier);
+    auto middle = dragMove(QPoint(view.viewport()->width() / 2, height / 2), Qt::CopyAction, &mime);
     view.move(&middle);
     const int stopped = bar->value();
     QTest::qWait(100);
     QCOMPARE(bar->value(), stopped);
 
     // Up near the top it goes back; leaving with no drag alive stops it.
-    QDragMoveEvent nearTop(QPoint(view.viewport()->width() / 2, 2), Qt::CopyAction, &mime,
-                           Qt::LeftButton, Qt::NoModifier);
+    auto nearTop = dragMove(QPoint(view.viewport()->width() / 2, 2), Qt::CopyAction, &mime);
     view.move(&nearTop);
     QTRY_VERIFY(bar->value() < stopped);
     QDragLeaveEvent leave;

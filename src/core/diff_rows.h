@@ -2,6 +2,7 @@
 
 #include "core/types.h"
 
+#include <limits>
 #include <vector>
 
 namespace gk {
@@ -22,6 +23,7 @@ struct DiffRow {
 /// with the i-th addition — the same rule the unified view uses to decide which lines'
 /// words to compare — and those two go on one row so a change reads across. Whatever is
 /// left over when one side is longer takes a row of its own beside an empty cell.
-std::vector<DiffRow> alignedRows(const DiffHunk& hunk);
+std::vector<DiffRow> alignedRows(
+    const DiffHunk& hunk, std::size_t limit = std::numeric_limits<std::size_t>::max());
 
 } // namespace gk

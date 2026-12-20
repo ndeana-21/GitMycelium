@@ -4,8 +4,10 @@
 #include "core/types.h"
 
 #include <QPair>
+#include <QPointer>
 #include <QString>
 #include <QUrl>
+#include <QTextCursor>
 #include <QVector>
 #include <QWidget>
 
@@ -24,6 +26,7 @@ class QTreeWidget;
 namespace gk {
 
 class RepoSession;
+class PaneHighlights;
 
 /// Three-pane merge editor: Ours | Base | Theirs on top, the editable Result
 /// below. This is the feature the project exists for, so it lives in the main
@@ -41,6 +44,7 @@ public:
     /// Re-points the view at another repository. The view is shared across the
     /// window's repository tabs, so a tab switch hands it a different session.
     void setSession(RepoSession* session);
+    void setAsyncReadsEnabled(bool on) { m_asyncReads = on; }
 
     void reload();
 
@@ -156,6 +160,9 @@ private slots:
     void findPrevious();
 
 private:
+    void finishOperation(bool abort);
+    void refreshAfterWrite();
+    void clearEntry();
     void showEntry(int index);
     /// Reads `path` from the working tree and stages it if it is resolved. Used by
     /// both the single-file and the all-files paths, so the marker check cannot be
@@ -167,11 +174,11 @@ private:
     /// document. Called whenever the file is (re)loaded, so a stale mask can never
     /// be applied to a different region.
     void resetRegionChoices();
-    void refreshResult();
-    QString renderCards() const;
+    void refreshResult(int changedRegion = -1);
+    void insertCard(QTextCursor& cursor, int region);
+    std::vector<QTextCursor> m_cards;
     QString regionHtml(std::size_t index, const ConflictRegion& region) const;
     QString chipHtml(std::size_t index, int choice, const QString& label) const;
-    QString binarySideNotice(const Oid& oid, const char* side) const;
     void applyChoice(int region, int choice);
     /// Sets every region to `choice` — the whole-file "Take ours" buttons, made to
     /// mean the same thing whether or not the file has regions. For a binary file
@@ -180,18 +187,23 @@ private:
     void keepCurrentSide(int choice);
     void updateResultMode();
 
-    void setPaneText(QTextEdit* pane, const QString& text,
-                     const std::vector<QVector<QPair<int, int>>>& emphasis = {},
-                     const QString& emphasisBackground = QString());
     void setStatus(const QString& text);
     void updateButtonState();
     void scrollToRegion(int index);
     void updateRegionLabel();
 
     RepoSession* m_session = nullptr;
+    bool m_asyncReads = false;
+    QPointer<RepoSession> m_finishing;
+    quint64 m_loadToken = 0;
+    ConflictEntry m_loadedEntry;
     QTreeWidget* m_fileList = nullptr;
     QTreeWidget* m_resolvedList = nullptr;
     QStringList m_resolvedPaths;
+    PaneHighlights* m_oursHighlights = nullptr;
+    PaneHighlights* m_baseHighlights = nullptr;
+    PaneHighlights* m_theirsHighlights = nullptr;
+    PaneHighlights* m_resultHighlights = nullptr;
     QTextEdit* m_ours = nullptr;
     QTextEdit* m_base = nullptr;
     QTextEdit* m_theirs = nullptr;
@@ -234,6 +246,7 @@ private:
     int m_currentRegion = -1;
     QString m_path;
     QString m_workdirMarked;
+    bool m_workdirReady = false;
     bool m_manualMode = false;
     bool m_binary = false;
     bool m_deleteModify = false;

@@ -33,11 +33,10 @@ public:
     explicit GraphOperationPanel(QWidget* parent = nullptr);
 
     /// Shows the list with its top-left at `at`, pressed back inside `room` when it would
-    /// hang over the edge (`at` and `room` in the parent's coordinates). `previewWarns`
-    /// paints the prediction as a warning rather than as a plain note.
+    /// hang over the edge (`at` and `room` in the parent's coordinates).
     void present(const QString& source, const QString& target, const QPoint& at,
-                 const QRect& room = QRect(), const QString& preview = QString(),
-                 bool previewWarns = false);
+                 const QRect& room = QRect(), bool checking = false);
+    void setPreview(const QString& text, bool warns, const QRect& room, bool checking = false);
 
     /// Closes and reports a dismissal, unless a choice was already reported. `reason`
     /// reaches the flow log and nowhere else.

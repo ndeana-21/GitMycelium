@@ -445,6 +445,7 @@ void CommitDetailsPanel::showCommit(const CommitInfo& commit, const std::vector<
 }
 
 void CommitDetailsPanel::showWorkingTree(const std::vector<FileChange>& changes) {
+    m_fileSkeleton->setActive(false);
     m_wip->setLoading(false);
     m_workingTree = true;
     m_comparing = false;

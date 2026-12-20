@@ -115,7 +115,7 @@ void GraphOperationPanel::applyTheme() {
 }
 
 void GraphOperationPanel::present(const QString& source, const QString& target, const QPoint& at,
-                                  const QRect& room, const QString& preview, bool previewWarns) {
+                                  const QRect& room, bool checking) {
     applyTheme();
     m_title->setText(QStringLiteral("%1 → %2").arg(source, target));
     m_rebase->setText(QStringLiteral("Rebase %1 onto %2").arg(source, target));
@@ -126,22 +126,9 @@ void GraphOperationPanel::present(const QString& source, const QString& target, 
     m_interactive->setText(
         QStringLiteral("Interactive rebase %1 onto %2").arg(source, target));
     m_checkout->setText(QStringLiteral("Check out %1").arg(target));
-    m_preview->setText(preview);
-    m_preview->setVisible(!preview.isEmpty());
-    m_preview->setStyleSheet(QStringLiteral("color:%1; font-size:%2px;")
-                                 .arg((previewWarns ? theme::warning() : theme::textDim()).name())
-                                 .arg(std::max(9, theme::baseFontPixelSize() - 2)));
     m_reported = false;
-
-    // Size first, place second: clamping before the labels were set would press the
-    // list back against the edge by the wrong amount.
-    adjustSize();
-    QPoint where = at;
-    if (room.isValid()) {
-        where.setX(qBound(room.left(), where.x(), std::max(room.left(), room.right() - width())));
-        where.setY(qBound(room.top(), where.y(), std::max(room.top(), room.bottom() - height())));
-    }
-    move(where);
+    move(at);
+    setPreview(checking ? QStringLiteral("Checking for conflicts…") : QString(), false, room, checking);
     // Watching the application, not just this widget: the press that dismisses the list
     // is usually one that never reaches it.
     qApp->installEventFilter(this);
@@ -154,6 +141,28 @@ void GraphOperationPanel::present(const QString& source, const QString& target, 
                      .arg(width())
                      .arg(height())
                      .arg(source, target));
+}
+
+void GraphOperationPanel::setPreview(const QString& preview, bool previewWarns,
+                                     const QRect& room, bool checking) {
+    m_preview->setText(preview);
+    m_preview->setVisible(!preview.isEmpty());
+    m_preview->setStyleSheet(QStringLiteral("color:%1; font-size:%2px;")
+                                 .arg((previewWarns ? theme::warning() : theme::textDim()).name())
+                                 .arg(std::max(9, theme::baseFontPixelSize() - 2)));
+    for (QPushButton* button : {m_rebase, m_merge, m_squash, m_interactive}) {
+        button->setEnabled(!checking);
+    }
+
+    // Size first, place second: clamping before the labels were set would press the
+    // list back against the edge by the wrong amount.
+    adjustSize();
+    QPoint where = pos();
+    if (room.isValid()) {
+        where.setX(qBound(room.left(), where.x(), std::max(room.left(), room.right() - width())));
+        where.setY(qBound(room.top(), where.y(), std::max(room.top(), room.bottom() - height())));
+    }
+    move(where);
 }
 
 void GraphOperationPanel::report(RefOperation operation) {

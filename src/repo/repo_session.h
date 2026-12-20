@@ -82,6 +82,8 @@ struct SessionSnapshot {
     std::vector<RefInfo> refs;
     std::unordered_map<std::string, std::vector<RefInfo>> refsByCommit;
     std::vector<FileChange> status;
+    std::vector<ConflictEntry> conflicts;
+    QStringList resolvedConflicts;
     std::vector<StashEntry> stashes;
     std::vector<WorktreeEntry> worktrees;
     /// The linked worktrees' changes, one `git status` each, read here rather than
@@ -291,7 +293,8 @@ public:
     /// The conflicted file as git's own merge would mark it up, built from the
     /// index stages in diff3 form (ours, base, theirs). `textAvailable` is set
     /// false for a binary conflict, where there is no text to compare.
-    QString conflictMarkedContent(const QString& path, bool* textAvailable = nullptr) const;
+    QString conflictMarkedContent(const QString& path, bool* textAvailable = nullptr,
+                                  ConflictStages* stages = nullptr) const;
 
     /// Size of a stage blob in bytes, or -1 when it is missing. Answers for a
     /// binary blob, which `conflictFileContent` cannot.
@@ -757,6 +760,7 @@ public:
 
 signals:
     void snapshotReady();
+    void linkedWorktreesReady();
     void commitsLoaded(gk::CommitPage page);
     void commitSearchProgress(gk::CommitSearchBatch batch);
     void refMetaLoaded(gk::RefMetaSnapshot snapshot);
@@ -834,6 +838,8 @@ private:
     std::shared_ptr<SessionSnapshot> readSnapshot() const;
     bool installSnapshot(std::shared_ptr<SessionSnapshot> snapshot);
     void runSnapshotWorker();
+    void refreshLinkedWorktrees();
+    bool m_linkedRunning = false;
 
     mutable QMutex m_mutex;
     std::unique_ptr<Repository> m_repo;

@@ -18,6 +18,7 @@
 
 #include <QHash>
 #include <QMainWindow>
+#include <QPointer>
 
 #include <QString>
 
@@ -64,6 +65,7 @@ class FileBrowser;
 class RepoSession;
 class RepoWatcher;
 class StartPage;
+enum class RefOperation;
 
 /// Offered as a menu so the operation is always explicit — dragging must never
 /// silently rewrite history.
@@ -482,7 +484,7 @@ private:
     void buildCommitPanel();
     void buildChangesPanel();
 
-    void refreshPanels();
+    void refreshPanels(bool gitState = true);
     /// What `refreshPanels` does with what it read; reads only from the session's
     /// snapshot when one is installed.
     void applyPanels();
@@ -493,6 +495,7 @@ private:
     void refreshStatusBar(const std::vector<FileChange>& changes);
     void showWorkingTreeChanges();
     void showWorkingTreeChanges(const std::vector<FileChange>& changes);
+    void invalidateFileSelection();
     void showCommitFiles(const QString& commitId);
     void showComparison(const QString& base, const QString& target);
     /// `base` is the merge base of the two revisions: what this branch has done on top
@@ -505,7 +508,7 @@ private:
                          const QString& label);
     void restoreRenderedFileFromView();
     void showBlameFor(const QString& path);
-    void showDocument(const DiffView::Document& document);
+    void showDocument(DiffView::Document document);
     void showCommitDetails(const QString& commitId, const CommitDetails& details);
     void showFileHistory(const QString& path);
     void showReflog();
@@ -586,6 +589,9 @@ private:
     void runCheckout(const QString& what, const QString& target,
                      std::function<bool(RepoSession&, QString*)> action,
                      std::function<void()> done = {});
+    void runBranchWrite(const QString& what, const QString& progress,
+                        std::function<bool(RepoSession&, QString*)> action,
+                        std::function<void()> done);
     void checkoutLocalBranch(const QString& name);
 
     enum class StageOp { Stage, Unstage, Discard };
@@ -614,9 +620,11 @@ private:
     /// follows it, after asking.
     void checkoutBranchFromGraph(const QString& shortName, RefKind kind);
     bool localBranchExists(const QString& shortName) const;
-    /// Runs the automatic conflict pass right after a rebase or a merge stops. A conflict
-    /// where nothing is actually contested should never reach the reader.
-    void sweepConflictsAfterOperation(const QString& what);
+    void runReplay(const QString& failure, const QString& success,
+                   std::function<bool(RepoSession&, QString*)> action);
+    void reportSweep(const QString& what, const RepoSession::SweepOutcome& sweep);
+    void integrateBranches(RefOperation operation, const QString& source,
+                           const QString& target, bool preflightShown);
     /// HEAD, the index and the checked-out branch's file, by identity and time: re-walking
     /// a million-commit history on every alt-tab is not an option.
     QString repositoryFingerprint() const;
@@ -652,6 +660,8 @@ private:
     /// checked-out one.
     void interactiveRebaseRange(const QString& base, const QString& tip = QStringLiteral("HEAD"),
                                 const QString& onto = {}, const QString& branch = {});
+    void editRebasePlan(const QString& base, const QString& tip, const QString& onto,
+                        const QString& branch, const std::vector<RebaseCandidate>& candidates);
     void interactiveRebaseFromCommit(const QString& commitId);
     /// The base is the two branches' merge base, so the replay is exactly `source` onto
     /// `target`.
@@ -700,13 +710,15 @@ private:
     void saveSubmoduleAutoupdate();
     void maybeAutoUpdateSubmodules();
     void onSubmodulesUpdated(bool ok, const QString& output);
-    /// Answers true when the operation should go ahead; without asking when there is
-    /// nothing to warn about, when git cannot predict the pair, or when the prediction
-    /// failed.
-    bool confirmPreflight(const QString& ours, const QString& theirs);
-    /// The one-line merge-tree prediction for a drop list, or empty when it could not be
-    /// computed. `warns` is set when it names conflicts.
-    QString dropPreviewText(const QString& source, const QString& target, bool* warns) const;
+    struct PreviewResult {
+        MergePreview preview;
+        QString error;
+        QString base;
+    };
+    bool confirmPreflight(const QString& ours, const QString& theirs, const PreviewResult& result);
+    void requestPreview(const QString& source, const QString& target, bool withBase,
+                        std::function<void(const PreviewResult&)> done);
+    void showBasePreview(const PreviewResult& result, bool silent);
     void refreshRerereActions();
 
     /// From `m_visibility`, HEAD and the repository's own refs. An inactive visibility
@@ -939,7 +951,9 @@ private:
     QAction* m_redoAction = nullptr;
     QToolBar* m_toolBar = nullptr;
     bool m_syncRunning = false;
-    bool m_checkoutRunning = false;
+    QPointer<RepoSession> m_branchWriteSession;
+    bool m_preflightRunning = false;
+    quint64 m_previewToken = 0;
     bool m_avatarsAllowed = false;
     /// Writes (stage, unstage, discard, stash, a batch of branches) run one after
     /// another on a worker, in the order the reader asked for them; the panels show

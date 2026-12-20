@@ -633,6 +633,8 @@ git_tree* stashUntrackedTree(git_repository* repo, git_commit* commit) {
 }
 
 void fillFromPatch(git_patch* patch, FileDiff& out) {
+    // libgit2 detects binary content while building the patch.
+    out.binary = (git_patch_get_delta(patch)->flags & GIT_DIFF_FLAG_BINARY) != 0;
     const std::size_t hunkCount = git_patch_num_hunks(patch);
     for (std::size_t hi = 0; hi < hunkCount; ++hi) {
         const git_diff_hunk* rawHunk = nullptr;
@@ -694,7 +696,11 @@ void fillFileDiff(git_diff* diff, std::size_t index, FileDiff& out) {
     if (git_patch_from_diff(&patch, diff, index) < 0) {
         fail("cannot create patch");
     }
-    fillFromPatch(patch, out);
+    if (patch) {
+        fillFromPatch(patch, out);
+    } else {
+        out.binary = (git_diff_get_delta(diff, index)->flags & GIT_DIFF_FLAG_BINARY) != 0;
+    }
 }
 
 } // namespace
@@ -1264,12 +1270,9 @@ std::unordered_map<std::string, std::vector<RefInfo>> Repository::refsByCommit(
     const HistoryFilter& filter) const {
     std::unordered_map<std::string, std::vector<RefInfo>> out;
 
-    const auto visible = [&filter](const RefInfo& ref) {
-        if (filter.visibleRefs.empty()) {
-            return true;
-        }
-        return std::find(filter.visibleRefs.begin(), filter.visibleRefs.end(), ref.fullName) !=
-               filter.visibleRefs.end();
+    const std::unordered_set<std::string> names(filter.visibleRefs.begin(), filter.visibleRefs.end());
+    const auto visible = [&names](const RefInfo& ref) {
+        return names.empty() || names.contains(ref.fullName);
     };
 
     for (const RefInfo& ref : refs()) {
@@ -1960,11 +1963,7 @@ FileDiff fileDiffFromDiff(git_diff* diff, const std::string& path) {
     result.kind = mapDelta(delta->status);
     result.oldMode = delta->old_file.mode;
     result.newMode = delta->new_file.mode;
-    // The binary flag is set while the patch is generated, so it must be read after
-    // fillFileDiff() has built one — reading it off the raw delta reports every blob
-    // as text.
     fillFileDiff(diff, index, result);
-    result.binary = (delta->flags & GIT_DIFF_FLAG_BINARY) != 0;
     return result;
 }
 
@@ -2089,7 +2088,6 @@ FileDiff Repository::stagedFileDiff(const std::string& path) const {
     const git_diff_delta* delta = git_diff_get_delta(diff, 0);
     result.oldPath = delta->old_file.path ? delta->old_file.path : path;
     result.newPath = delta->new_file.path ? delta->new_file.path : path;
-    result.binary = (delta->flags & GIT_DIFF_FLAG_BINARY) != 0;
     result.kind = mapDelta(delta->status);
     result.oldMode = delta->old_file.mode;
     result.newMode = delta->new_file.mode;
@@ -2154,7 +2152,6 @@ FileDiff Repository::workdirFileDiff(const std::string& path) const {
 
     result.oldPath = delta->old_file.path ? delta->old_file.path : path;
     result.newPath = delta->new_file.path ? delta->new_file.path : path;
-    result.binary = (delta->flags & GIT_DIFF_FLAG_BINARY) != 0;
     result.kind = mapDelta(delta->status);
     result.oldMode = delta->old_file.mode;
     result.newMode = delta->new_file.mode;
@@ -2199,8 +2196,9 @@ FileDiff Repository::untrackedFileDiff(const std::string& path) const {
     check(git_patch_from_buffers(&patch, nullptr, 0, nullptr, bytes.data(), bytes.size(),
                                  path.c_str(), &opts),
           "cannot diff an untracked file");
-    result.binary = (git_patch_get_delta(patch)->flags & GIT_DIFF_FLAG_BINARY) != 0;
-    fillFromPatch(patch, result);
+    if (patch) {
+        fillFromPatch(patch, result);
+    }
     return result;
 }
 
@@ -2422,7 +2420,8 @@ std::string Repository::workdirFileContent(const std::string& path) const {
     return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
-std::string Repository::conflictMarkedContent(const std::string& path, bool* textAvailable) const {
+std::string Repository::conflictMarkedContent(const std::string& path, bool* textAvailable,
+                                              ConflictStages* stages) const {
     if (textAvailable) {
         *textAvailable = false;
     }
@@ -2452,9 +2451,12 @@ std::string Repository::conflictMarkedContent(const std::string& path, bool* tex
         return !binary;
     };
 
-    std::string ancestorText;
-    std::string oursText;
-    std::string theirsText;
+    ConflictStages local;
+    ConflictStages& content = stages ? *stages : local;
+    content = {};
+    auto& ancestorText = content.base;
+    auto& oursText = content.ours;
+    auto& theirsText = content.theirs;
     stageText(GIT_INDEX_STAGE_ANCESTOR, &ancestorText);
     const bool oursIsText = stageText(GIT_INDEX_STAGE_OURS, &oursText);
     const bool theirsIsText = stageText(GIT_INDEX_STAGE_THEIRS, &theirsText);
@@ -2884,9 +2886,10 @@ MergeResult Repository::mergeBranch(const std::string& branch) {
     fail("cannot merge '" + branch + "': " + failureText(run));
 }
 
-MergePreview Repository::previewMerge(const std::string& ours, const std::string& theirs) const {
+MergePreview Repository::previewMerge(const std::string& workDir, const std::string& ours,
+                                        const std::string& theirs, Oid& mergedTree) {
     MergePreview preview;
-    const std::filesystem::path workDir = workDirOf(m_repo);
+    mergedTree.clear();
     if (workDir.empty()) {
         return preview;
     }
@@ -2897,7 +2900,7 @@ MergePreview Repository::previewMerge(const std::string& ours, const std::string
     // first line of stdout is skipped as the written tree.
     const ProcessResult result =
         runGit({"merge-tree", "--write-tree", "--name-only", "--no-messages", ours, theirs},
-               workDir.string());
+               workDir);
 
     // git refuses a pair with no merge to make (one side already reachable from the
     // other): exit 1 with the reason on stderr and nothing on stdout. There is no
@@ -2909,15 +2912,13 @@ MergePreview Repository::previewMerge(const std::string& ours, const std::string
     preview.clean = result.exitCode == 0;
 
     std::istringstream stream(result.out);
-    std::string treeLine;
-    std::getline(stream, treeLine);
+    std::getline(stream, mergedTree);
     std::string line;
     while (std::getline(stream, line)) {
         if (!line.empty()) {
             preview.conflictedPaths.push_back(line);
         }
     }
-    preview.conflictedLines = predictedConflictLines(treeLine, preview.conflictedPaths);
     return preview;
 }
 
@@ -3151,8 +3152,8 @@ bool isHexToken(const std::string& token) {
 
 } // namespace
 
-std::vector<BlameLine> Repository::blame(const std::string& path, const Oid& revision) const {
-    const std::string workDir = workDirOf(m_repo).string();
+std::vector<BlameLine> Repository::blame(const std::string& workDir, const std::string& path,
+                                          const Oid& revision) {
     if (workDir.empty()) {
         fail("cannot blame in a bare repository");
     }
@@ -3219,9 +3220,9 @@ std::vector<BlameLine> Repository::blame(const std::string& path, const Oid& rev
     return out;
 }
 
-std::vector<FileHistoryEntry> Repository::fileHistory(const std::string& path,
-                                                     const std::string& revision) const {
-    const std::string workDir = workDirOf(m_repo).string();
+std::vector<FileHistoryEntry> Repository::fileHistory(const std::string& workDir,
+                                                       const std::string& path,
+                                                       const std::string& revision) {
     if (workDir.empty()) {
         fail("cannot read file history in a bare repository");
     }

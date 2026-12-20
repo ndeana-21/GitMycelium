@@ -61,6 +61,7 @@ class DiffViewTest : public QObject {
 
 private slots:
     void countsEveryHunk();
+    void boundsLongDeletions();
     void arrowWalksForwardAndWraps();
     void arrowWalksBackwardFromTheEnd();
     void switchingToFileViewHidesTheChanges();
@@ -75,6 +76,40 @@ private slots:
     void theMinimapMarksChangesAndHidesInTheFileView();
     void theExternalButtonReportsThePath();
 };
+
+void DiffViewTest::boundsLongDeletions() {
+    DiffView view;
+    auto doc = documentWith(1);
+    auto& lines = doc.diff.hunks.front().lines;
+    for (int n : {4999, 5000, 5001}) {
+        lines.assign(n, DiffLine{DiffLineKind::Removed, "gone"});
+        view.show(doc);
+        QString text;
+        for (auto* pane : view.findChildren<QTextEdit*>()) {
+            if (pane->toPlainText().contains("gone")) {
+                text = pane->toPlainText();
+            }
+        }
+        QCOMPARE(text.count("gone"), std::min(n, 5000));
+        QCOMPARE(text.contains("diff truncated"), n > 5000);
+        QCOMPARE(view.document().diff.hunks.front().lines.size(), std::size_t(n));
+    }
+    doc.staging = DiffView::Staging::Stage;
+    lines[4999] = {DiffLineKind::Added, "visible"};
+    lines[5000] = {DiffLineKind::Added, "hidden"};
+    view.show(doc);
+    QSignalSpy staged(&view, &DiffView::changeStagedRequested);
+    view.requestLineStaging(0, 4999);
+    QCOMPARE(staged.size(), 1);
+    QCOMPARE(staged.first().at(2).value<QVector<int>>(), QVector<int>{4999});
+    bool found = false;
+    for (auto* pane : view.findChildren<QTextEdit*>()) {
+        const auto text = pane->toPlainText();
+        found |= text.contains("visible");
+        QVERIFY(!text.contains("hidden"));
+    }
+    QVERIFY(found);
+}
 
 void DiffViewTest::countsEveryHunk() {
     DiffView view;

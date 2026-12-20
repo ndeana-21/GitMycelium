@@ -111,7 +111,16 @@ void HistoryPagingTest::hasMoreIsExactAtAPageBoundary() {
     QCOMPARE(session.commitsBlocking(0, 10, &hasMore).size(), std::size_t(10));
     QVERIFY2(hasMore, "ten more commits are left");
 
-    QCOMPARE(session.commitsBlocking(10, 10, &hasMore).size(), std::size_t(10));
+    QFile file(QDir(m_path).filePath("c20.txt"));
+    QVERIFY(file.open(QIODevice::Append));
+    QCOMPARE(file.write("edited"), 6);
+    file.close();
+    session.primeSnapshot();
+    QCOMPARE(session.status().size(), std::size_t{1});
+    const auto page = session.commitsBlocking(10, 10, &hasMore);
+    QCOMPARE(page.size(), std::size_t(10));
+    QCOMPARE(page.front().summary, std::string("c10"));
+    QCOMPARE(page.back().summary, std::string("c1"));
     QVERIFY2(!hasMore, "the second page ends the history exactly");
 }
 

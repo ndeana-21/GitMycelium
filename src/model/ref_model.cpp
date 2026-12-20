@@ -73,6 +73,13 @@ void RefModel::setFilter(const QString& pattern, bool regex) {
     }
     m_filter = pattern;
     m_regex = regex;
+    m_filterError.clear();
+    if (regex) {
+        m_pattern = QRegularExpression(pattern, QRegularExpression::CaseInsensitiveOption);
+        if (!m_pattern.isValid()) {
+            m_filterError = m_pattern.errorString();
+        }
+    }
     refresh();
 }
 
@@ -176,14 +183,7 @@ bool RefModel::matches(const QString& name) const {
         return true;
     }
     if (m_regex) {
-        const QRegularExpression re(m_filter, QRegularExpression::CaseInsensitiveOption);
-        if (!re.isValid()) {
-            // An invalid pattern matches nothing — the honest answer, and
-            // filterError() carries the reason. Matching anyway would only emit a
-            // Qt warning per row.
-            return false;
-        }
-        return re.match(name).hasMatch();
+        return m_filterError.isEmpty() && m_pattern.match(name).hasMatch();
     }
     return name.contains(m_filter, Qt::CaseInsensitive);
 }
@@ -213,14 +213,6 @@ void RefModel::refresh() {
         }
     }
     setHorizontalHeaderLabels({QStringLiteral("Reference")});
-
-    m_filterError.clear();
-    if (!m_filter.isEmpty() && m_regex) {
-        const QRegularExpression re(m_filter);
-        if (!re.isValid()) {
-            m_filterError = re.errorString();
-        }
-    }
 
     appendPinned();
     appendSection(QStringLiteral("Local"), RefKind::LocalBranch);
