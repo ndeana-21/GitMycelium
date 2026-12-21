@@ -77,6 +77,7 @@ private slots:
     void pullMergeJoinsDivergedHistory();
     void pullRebaseReplaysLocalCommits();
     void pushSetsUpstreamOnFirstPush();
+    void pushChecksTrackingOfThePushedBranch();
     void pushTagPushesOneAndPushTagsPushesAll();
     void setUpstreamMakesTheBranchFollow();
     void deleteTagRemovesTheName();
@@ -210,6 +211,7 @@ void RemotesTest::pullRebaseReplaysLocalCommits() {
 
 void RemotesTest::pushSetsUpstreamOnFirstPush() {
     QVERIFY(git(m_path, {"checkout", "-q", "-b", "feature"}));
+    QVERIFY(git(m_path, {"config", "push.default", "nothing"}));
     QVERIFY(writeFile(m_path, "feat.txt", "feat\n"));
     QVERIFY(git(m_path, {"add", "-A"}));
     QVERIFY(git(m_path, {"commit", "-qm", "feat"}));
@@ -218,13 +220,28 @@ void RemotesTest::pushSetsUpstreamOnFirstPush() {
     QVERIFY(session.open(m_path));
     QVERIFY(!session.upstreamInfo().configured);
 
-    const SyncResult result =
-        session.syncBlocking(SyncKind::Push, QStringLiteral("origin"), QStringLiteral("feature"));
+    const SyncResult result = session.syncBlocking(SyncKind::Push, QStringLiteral("origin"), {});
     QVERIFY2(result.ok, result.output.c_str());
 
     const UpstreamInfo upstream = session.upstreamInfo();
     QVERIFY(upstream.configured);
     QCOMPARE(QString::fromStdString(upstream.name), QStringLiteral("origin/feature"));
+}
+
+void RemotesTest::pushChecksTrackingOfThePushedBranch() {
+    const QString branch = QStringLiteral("feature/new");
+    QVERIFY(git(m_path, {"branch", "--no-track", branch}));
+    RepoSession session;
+    QVERIFY(session.open(m_path));
+    QVERIFY(session.upstreamInfo().configured);
+
+    const SyncResult first = session.syncBlocking(SyncKind::Push, {}, branch);
+    QVERIFY2(first.ok, first.output.c_str());
+    QCOMPARE(session.upstreamInfo(branch).name, std::string("origin/feature/new"));
+
+    const SyncResult second = session.syncBlocking(SyncKind::Push, QStringLiteral("backup"), branch);
+    QVERIFY2(second.ok, second.output.c_str());
+    QCOMPARE(session.upstreamInfo(branch).name, std::string("origin/feature/new"));
 }
 
 void RemotesTest::pushTagPushesOneAndPushTagsPushesAll() {

@@ -2714,8 +2714,9 @@ SyncResult RepoSession::syncBlocking(SyncKind kind, const QString& remote,
     case SyncKind::Push: {
         // Push without an upstream should also configure tracking, so the
         // ahead/behind counters start working on the next refresh.
-        const UpstreamInfo upstream = upstreamInfo();
-        return ops.push(remote.toStdString(), branch.toStdString(), !upstream.configured);
+        const QString target = branch.isEmpty() ? QString::fromStdString(repositoryInfo.headBranch)
+                                                : branch;
+        return ops.push(remote.toStdString(), target.toStdString(), !upstreamInfo(target).configured);
     }
     case SyncKind::PushForce:
         // A force push rewrites a branch that already exists; there is nothing to
