@@ -4,6 +4,28 @@ All notable changes to GitMycelium are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.4.3] - 2026-12-24
+
+### Changed
+
+- Scrolling through large histories and highlighting branches take less time.
+  The graph uses less memory and limits animations to rows near the viewport.
+- Commits, amendments, resets, cherry-picks and other Git operations run in
+  the background. The window stays responsive while Git waits for hooks.
+- Fetch, pull and push preserve your position in the graph.
+
+### Fixed
+
+- Pushing a branch sets upstream tracking for the branch being pushed.
+- A pending commit no longer clears a new draft typed while Git is running.
+  A failed commit keeps the draft and skips the requested push.
+
+### Downloads
+
+- **Linux x86_64:** `GitMycelium-1.4.3-x86_64.AppImage`.
+- **macOS (Apple Silicon):** `GitMycelium-1.4.3-arm64.dmg`.
+- **Windows x86_64:** `GitMycelium-1.4.3-windows-x86_64.zip`.
+
 ## [1.4.2] - 2026-12-20
 
 ### Changed
