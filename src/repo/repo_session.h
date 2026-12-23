@@ -41,6 +41,7 @@ struct CommitPage {
     /// The labels by commit for the same filter, read with the page when it was asked
     /// for them: a page that replaces the graph brings the labels it is drawn with.
     bool hasRefs = false;
+    RepoInfo info;
     std::unordered_map<std::string, std::vector<RefInfo>> refs;
 };
 

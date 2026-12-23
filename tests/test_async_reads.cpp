@@ -16,6 +16,7 @@
 #include "model/commit_model.h"
 #include "graph/graph_layout.h"
 
+#include <QCheckBox>
 #include <QDir>
 #include <QFile>
 #include <QLabel>
@@ -49,6 +50,21 @@ bool writeFile(const QString& path, const QString& content) {
     }
     return file.write(content.toUtf8()) == content.toUtf8().size();
 }
+
+#ifndef Q_OS_WIN
+// Only the GUI test can release the hook. If a slot waits on Git, the hook times out.
+bool installWaitingHook(const QString& repo, const QString& hook) {
+    const auto path = repo + "/.git/hooks/" + hook;
+    return writeFile(path, "#!/bin/sh\n"
+        "touch .git/" + hook + ".waiting\n"
+        "for i in 1 2 3 4 5 6 7 8 9 10; do\n"
+        "  test -f .git/" + hook + ".ready && exit 0\n"
+        "  sleep 0.2\n"
+        "done\n"
+        "touch .git/" + hook + ".expired\nexit 1\n") &&
+        QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+}
+#endif
 
 bool hasBranch(const std::vector<RefInfo>& refs, const std::string& name) {
     return std::any_of(refs.begin(), refs.end(), [&](const RefInfo& ref) {
@@ -103,6 +119,8 @@ private slots:
     void aCommitsFilesLoadBehindASkeleton();
     void aTabShownBeforeComesBackWithoutSkeletons();
     void aCheckoutRunsOnAWorker();
+    void commitPushAndPullKeepProcessingEvents();
+    void failedCommitDoesNotPushOrLoseTheDraft();
     void aDropChecksThenMergesOnAWorker();
     void aRebaseRunsOnAWorker_data();
     void aRebaseRunsOnAWorker();
@@ -275,7 +293,16 @@ void AsyncReadsTest::aCheckoutRunsOnAWorker() {
     QVERIFY(window.openRepository(m_repo));
     QTRY_VERIFY_WITH_TIMEOUT(allReady(window.loadingStateForDiagnostics()), 5000);
 
+#ifndef Q_OS_WIN
+    QVERIFY(installWaitingHook(m_repo, "post-checkout"));
+#endif
     window.commandPaletteForDiagnostics(QStringLiteral("Checkout topic"), true);
+#ifndef Q_OS_WIN
+    QTRY_VERIFY(QFile::exists(m_repo + "/.git/post-checkout.waiting"));
+    QCOMPARE(window.currentBranchName(), std::string("main"));
+    QVERIFY(!QFile::exists(m_repo + "/.git/post-checkout.expired"));
+    QVERIFY(writeFile(m_repo + "/.git/post-checkout.ready", ""));
+#endif
     QTRY_COMPARE_WITH_TIMEOUT(window.currentBranchName(), std::string("topic"), 5000);
     QTRY_VERIFY_WITH_TIMEOUT(allReady(window.loadingStateForDiagnostics()), 5000);
     auto* branch = window.findChild<QLabel*>(QStringLiteral("statusBranch"));
@@ -321,6 +348,112 @@ bool diffShows(const DiffView* view, const std::string& text) {
 }
 
 } // namespace
+
+void AsyncReadsTest::commitPushAndPullKeepProcessingEvents() {
+#ifdef Q_OS_WIN
+    QSKIP("The hook fixture uses POSIX shell permissions.");
+#else
+    const QString remote = m_dir->filePath("remote");
+    QVERIFY(git(m_repo, {"clone", "-q", "--bare", ".", remote}));
+    QVERIFY(git(m_repo, {"remote", "add", "origin", remote}));
+    QVERIFY(git(m_repo, {"add", "f.txt"}));
+    for (const QString& hook : QStringList{"pre-commit", "pre-push", "post-merge"}) {
+        QVERIFY(installWaitingHook(m_repo, hook));
+    }
+    MainWindow window;
+    window.setHeadless(true);
+    window.setAsyncReadsEnabled(true);
+    QVERIFY(window.openRepository(m_repo));
+    QTRY_VERIFY(allReady(window.loadingStateForDiagnostics()));
+    auto* panel = window.findChild<WorkingTreePanel*>();
+    QVERIFY(panel);
+    QTRY_COMPARE(panel->stagedCount(), 1);
+    auto* push = panel->findChild<QCheckBox*>("pushAfterCommit");
+    QVERIFY(push);
+    push->setChecked(true);
+    panel->setCommitMessage("third");
+    const auto oldHead = revParse(m_repo, "HEAD");
+    emit panel->commitRequested(panel->commitMessage());
+    QTRY_VERIFY(QFile::exists(m_repo + "/.git/pre-commit.waiting"));
+    QCOMPARE(window.currentBranchName(), std::string("main"));
+    QCOMPARE(revParse(m_repo, "HEAD"), oldHead);
+    emit panel->commitRequested(panel->commitMessage());
+    panel->setCommitMessage("next draft");
+    QVERIFY(writeFile(m_repo + "/.git/pre-commit.ready", ""));
+    QTRY_VERIFY(QFile::exists(m_repo + "/.git/pre-push.waiting"));
+    QVERIFY(window.syncRunningForDiagnostics());
+    const auto committed = revParse(m_repo, "HEAD");
+    QVERIFY(committed != oldHead);
+    QCOMPARE(revParse(m_repo, "HEAD~1"), oldHead);
+    QCOMPARE(revParse(remote, "HEAD"), oldHead);
+    QCOMPARE(panel->commitMessage(), QString("next draft"));
+    QVERIFY(writeFile(m_repo + "/.git/pre-push.ready", ""));
+    QTRY_VERIFY(!window.syncRunningForDiagnostics());
+    QCOMPARE(revParse(remote, "HEAD"), committed);
+
+    const QString other = m_dir->filePath("other");
+    QVERIFY(git(m_repo, {"clone", "-q", remote, other}));
+    QVERIFY(git(other, {"commit", "--allow-empty", "-qm", "fourth"}));
+    QVERIFY(git(other, {"push", "-q", "origin", "main"}));
+    window.commandPaletteForDiagnostics("Pull", true);
+    QTRY_VERIFY(QFile::exists(m_repo + "/.git/post-merge.waiting"));
+    QVERIFY(window.syncRunningForDiagnostics());
+    QVERIFY(!QFile::exists(m_repo + "/.git/post-merge.expired"));
+    QVERIFY(writeFile(m_repo + "/.git/post-merge.ready", ""));
+    QTRY_VERIFY(!window.syncRunningForDiagnostics());
+    QCOMPARE(revParse(m_repo, "HEAD"), revParse(remote, "HEAD"));
+    QTRY_VERIFY(modelOf(window)->rowForCommit(revParse(remote, "HEAD")) >= 0);
+#endif
+}
+
+void AsyncReadsTest::failedCommitDoesNotPushOrLoseTheDraft() {
+#ifdef Q_OS_WIN
+    QSKIP("The hook fixture uses POSIX shell permissions.");
+#else
+    const QString remote = m_dir->filePath("remote");
+    QVERIFY(git(m_repo, {"clone", "-q", "--bare", ".", remote}));
+    QVERIFY(git(m_repo, {"remote", "add", "origin", remote}));
+    QVERIFY(git(m_repo, {"add", "f.txt"}));
+    const auto reject = m_repo + "/.git/hooks/pre-commit";
+    const auto pushHook = m_repo + "/.git/hooks/pre-push";
+    QVERIFY(writeFile(reject, "#!/bin/sh\nexit 1\n"));
+    const auto receive = remote + "/hooks/pre-receive";
+    QVERIFY(writeFile(pushHook, "#!/bin/sh\ntouch .git/push-attempted\n"));
+    QVERIFY(writeFile(receive, "#!/bin/sh\ntouch refused\nexit 1\n"));
+    for (const auto& path : {reject, pushHook, receive}) {
+        QVERIFY(QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+    }
+
+    MainWindow window;
+    window.setHeadless(true);
+    window.setAsyncReadsEnabled(true);
+    QVERIFY(window.openRepository(m_repo));
+    QTRY_VERIFY(allReady(window.loadingStateForDiagnostics()));
+    auto* panel = window.findChild<WorkingTreePanel*>();
+    QVERIFY(panel);
+    QTRY_COMPARE(panel->stagedCount(), 1);
+    auto* push = panel->findChild<QCheckBox*>("pushAfterCommit");
+    QVERIFY(push);
+    push->setChecked(true);
+    const auto before = revParse(m_repo, "HEAD");
+    panel->setCommitMessage("try again");
+    emit panel->commitRequested(panel->commitMessage());
+    QTRY_VERIFY(window.notificationsForDiagnostics({}).join('\n').contains("Cannot commit"));
+    QCOMPARE(panel->commitMessage(), QString("try again"));
+    QCOMPARE(revParse(m_repo, "HEAD"), before);
+    QVERIFY(!window.syncRunningForDiagnostics());
+    QVERIFY(!QFile::exists(m_repo + "/.git/push-attempted"));
+
+    QVERIFY(QFile::remove(reject));
+    emit panel->commitRequested(panel->commitMessage());
+    QTRY_VERIFY(window.notificationsForDiagnostics({}).join('\n').contains("push failed"));
+    QVERIFY(QFile::exists(m_repo + "/.git/push-attempted"));
+    QVERIFY(QFile::exists(remote + "/refused"));
+    QVERIFY(revParse(m_repo, "HEAD") != before);
+    QCOMPARE(revParse(remote, "HEAD"), before);
+    QVERIFY(panel->commitMessage().isEmpty());
+#endif
+}
 
 void AsyncReadsTest::aDropChecksThenMergesOnAWorker() {
     QVERIFY(git(m_repo, {"checkout", "-qb", "topic"}));
@@ -413,8 +546,17 @@ void AsyncReadsTest::aRebaseRunsOnAWorker() {
         QTRY_COMPARE(dialogs.editors, 1);
         QTRY_COMPARE(revParse(m_repo, "topic~2"), main);
     } else {
+#ifndef Q_OS_WIN
+        QVERIFY(installWaitingHook(m_repo, "pre-rebase"));
+#endif
         emit graph->rebaseRequested("topic", "main");
         QVERIFY(graph->busy());
+#ifndef Q_OS_WIN
+        QTRY_VERIFY(QFile::exists(m_repo + "/.git/pre-rebase.waiting"));
+        QCOMPARE(window.currentBranchName(), std::string("main"));
+        QVERIFY(!QFile::exists(m_repo + "/.git/pre-rebase.expired"));
+        QVERIFY(writeFile(m_repo + "/.git/pre-rebase.ready", ""));
+#endif
     }
     window.tabsForDiagnostics("activate", {"0"});
     QTRY_COMPARE(revParse(m_repo, "topic~2"), main);

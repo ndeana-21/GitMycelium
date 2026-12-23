@@ -12,6 +12,7 @@
 #include "git/stash.h"
 
 #include <QElapsedTimer>
+#include <QScopeGuard>
 #include <QThreadPool>
 
 #include <algorithm>
@@ -565,7 +566,7 @@ bool RepoSession::unstageFiles(const QStringList& paths, QString* errorOut) {
 
 bool RepoSession::writeIndex(QString* errorOut, const std::function<void(Repository&)>& write) {
     QMutexLocker lock(&m_mutex);
-    ++m_snapshotEpoch;
+    const RetireSnapshotOnExit retire{this};
     if (!m_repo) {
         if (errorOut) {
             *errorOut = QStringLiteral("no repository is open");
@@ -584,43 +585,11 @@ bool RepoSession::writeIndex(QString* errorOut, const std::function<void(Reposit
 }
 
 bool RepoSession::stageAll(QString* errorOut) {
-    QMutexLocker lock(&m_mutex);
-    ++m_snapshotEpoch;
-    if (!m_repo) {
-        if (errorOut) {
-            *errorOut = QStringLiteral("no repository is open");
-        }
-        return false;
-    }
-    try {
-        m_repo->stageAll();
-        return true;
-    } catch (const std::exception& error) {
-        if (errorOut) {
-            *errorOut = QString::fromUtf8(error.what());
-        }
-        return false;
-    }
+    return writeIndex(errorOut, [](Repository& repo) { repo.stageAll(); });
 }
 
 bool RepoSession::discardFileChanges(const QString& path, QString* errorOut) {
-    QMutexLocker lock(&m_mutex);
-    ++m_snapshotEpoch;
-    if (!m_repo) {
-        if (errorOut) {
-            *errorOut = QStringLiteral("no repository is open");
-        }
-        return false;
-    }
-    try {
-        m_repo->discardFileChanges(path.toStdString());
-        return true;
-    } catch (const std::exception& error) {
-        if (errorOut) {
-            *errorOut = QString::fromUtf8(error.what());
-        }
-        return false;
-    }
+    return writeIndex(errorOut, [&](Repository& repo) { repo.discardFileChanges(path.toStdString()); });
 }
 
 bool RepoSession::discardAllChanges(QString* errorOut) {
@@ -651,7 +620,7 @@ bool RepoSession::createCommit(const QString& message, bool sign, QString* newCo
 
 bool RepoSession::undo(QString* labelOut, QString* errorOut) {
     QMutexLocker lock(&m_mutex);
-    ++m_snapshotEpoch;
+    const RetireSnapshotOnExit retire{this};
     if (!m_repo) {
         if (errorOut) {
             *errorOut = QStringLiteral("no repository is open");
@@ -715,7 +684,7 @@ bool RepoSession::undo(QString* labelOut, QString* errorOut) {
 
 bool RepoSession::redo(QString* labelOut, QString* errorOut) {
     QMutexLocker lock(&m_mutex);
-    ++m_snapshotEpoch;
+    const RetireSnapshotOnExit retire{this};
     if (!m_repo) {
         if (errorOut) {
             *errorOut = QStringLiteral("no repository is open");
@@ -894,7 +863,8 @@ template <typename Fn>
 bool guarded(QMutex* mutex, std::atomic<quint64>* epoch, std::unique_ptr<Repository>& repo,
              QString* errorOut, Fn&& fn) {
     QMutexLocker lock(mutex);
-    ++*epoch;
+    // Readers can use the last confirmed snapshot while Git holds the lock.
+    const auto retire = qScopeGuard([epoch] { ++*epoch; });
     if (!repo) {
         if (errorOut) {
             *errorOut = QStringLiteral("no repository is open");
@@ -1032,7 +1002,8 @@ template <typename Fn>
 bool recorded(QMutex* mutex, std::atomic<quint64>* epoch, std::unique_ptr<Repository>& repo,
               Oplog* oplog, const QString& label, QString* errorOut, Fn&& fn) {
     QMutexLocker lock(mutex);
-    ++*epoch;
+    // Readers can use the last confirmed snapshot while Git holds the lock.
+    const auto retire = qScopeGuard([epoch] { ++*epoch; });
     if (!repo) {
         if (errorOut) {
             *errorOut = QStringLiteral("no repository is open");
@@ -2772,7 +2743,9 @@ void RepoSession::requestSync(SyncKind kind, const QString& remote, const QStrin
             return;
         }
 
-        const SyncResult result = syncBlocking(kind, remote, branch, mode);
+        const QString target = branch.isEmpty() && kind == SyncKind::Pull
+                                   ? QString::fromStdString(info().headBranch) : branch;
+        const SyncResult result = syncBlocking(kind, remote, target, mode);
         if (!m_alive.load()) {
             return;
         }
@@ -3269,8 +3242,7 @@ std::unordered_map<std::string, std::vector<RefInfo>> RepoSession::refsByCommit(
 void RepoSession::requestCommits(quint64 generation, quint64 skip, quint32 limit,
                                  const HistoryFilter& filter, bool withRefs) {
     startWorker([this, generation, skip, limit, filter, withRefs] {
-        QVector<CommitInfo> page;
-        std::unordered_map<std::string, std::vector<RefInfo>> refs;
+        CommitPage result;
         bool hasMore = false;
         QString error;
         std::size_t readOutsideGraph = 0;
@@ -3284,17 +3256,18 @@ void RepoSession::requestCommits(quint64 generation, quint64 skip, quint32 limit
                 m_repo->invalidateCommitWalk();
             }
             try {
-                const auto rows = m_repo->commits(skip, limit, &hasMore, filter);
-                page.reserve(static_cast<int>(rows.size()));
-                for (const auto& row : rows) {
-                    page.push_back(row);
+                auto rows = m_repo->commits(skip, limit, &hasMore, filter);
+                result.commits.reserve(static_cast<int>(rows.size()));
+                for (auto& row : rows) {
+                    result.commits.push_back(std::move(row));
                 }
                 if (withRefs) {
-                    refs = m_repo->refsByCommit(filter);
+                    result.refs = m_repo->refsByCommit(filter);
+                    result.info = m_repo->info();
                 }
                 if (m_autoCommitGraph.load() && m_repo->commitGraphEnabled()) {
                     readOutsideGraph = m_repo->walkReadOutsideGraph();
-                    const RepoInfo repositoryInfo = m_repo->info();
+                    const RepoInfo repositoryInfo = withRefs ? result.info : m_repo->info();
                     dir = repositoryInfo.workDir.empty() ? repositoryInfo.gitDir
                                                          : repositoryInfo.workDir;
                 }
@@ -3305,14 +3278,11 @@ void RepoSession::requestCommits(quint64 generation, quint64 skip, quint32 limit
         if (!m_alive.load()) {
             return;
         }
-        CommitPage result;
         result.generation = generation;
         result.skip = skip;
-        result.commits = std::move(page);
         result.hasMore = hasMore;
         result.error = error;
         result.hasRefs = withRefs && error.isEmpty();
-        result.refs = std::move(refs);
         emit commitsLoaded(result);
         indexHistoryIfWorthIt(readOutsideGraph, dir);
     });

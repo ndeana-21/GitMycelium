@@ -337,7 +337,7 @@ public:
     /// One of `fetch`, `fetch-all`, `pull`, `pull-merge`, `pull-rebase`, `push`,
     /// `push-tags`, `push-tag`.
     QStringList syncForDiagnostics(const QString& operation, const QString& argument);
-    bool syncRunningForDiagnostics() const { return m_syncRunning; }
+    bool syncRunningForDiagnostics() const { return !m_syncSession.isNull(); }
     QStringList setUpstreamForDiagnostics(const QString& upstream);
 
     QStringList autoFetchForDiagnostics(const QString& operation, const QStringList& remotes);
@@ -463,6 +463,7 @@ private:
     static bool applyHunkTo(RepoSession& session, const QString& path, int hunkIndex,
                             const QVector<int>& lines, RepoSession::HunkApply what,
                             QString* error);
+    bool indexWriteBlocked();
     bool writesPending() const { return m_writeRunning || !m_writes.empty(); }
     /// The graph rows down to the bottom of the screen: what an in-place re-read walks.
     int historyRowsOnScreen() const;
@@ -582,8 +583,6 @@ private:
     void updateAllSubmodules();
     void syncAllSubmodules();
 
-    void runWrite(const QString& what, const std::function<bool(QString*)>& action,
-                  bool resetHistory = true);
     /// A checkout, on a worker when reads are asynchronous: on a large work tree it
     /// rewrites thousands of files. `done` runs after a successful one.
     void runCheckout(const QString& what, const QString& target,
@@ -591,7 +590,7 @@ private:
                      std::function<void()> done = {});
     void runBranchWrite(const QString& what, const QString& progress,
                         std::function<bool(RepoSession&, QString*)> action,
-                        std::function<void()> done);
+                        std::function<void()> done = {}, const QString& pushRemote = {});
     void checkoutLocalBranch(const QString& name);
 
     enum class StageOp { Stage, Unstage, Discard };
@@ -950,7 +949,7 @@ private:
     QAction* m_undoAction = nullptr;
     QAction* m_redoAction = nullptr;
     QToolBar* m_toolBar = nullptr;
-    bool m_syncRunning = false;
+    QPointer<RepoSession> m_syncSession;
     QPointer<RepoSession> m_branchWriteSession;
     bool m_preflightRunning = false;
     quint64 m_previewToken = 0;

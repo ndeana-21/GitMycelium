@@ -351,12 +351,16 @@ void MainWindow::wireContext(RepoContext* context) {
                     onSyncFinished(ok, summary, output);
                     return;
                 }
-                m_syncRunning = false;
+                m_syncSession.clear();
                 m_silentSync = false;
-                m_commitView->setBusy(false);
+                m_commitView->setBusy(m_branchWriteSession == m_session);
                 updateSyncActions();
+                if (!ok && context) {
+                    notify(NotificationLog::Error, QStringLiteral("%1: %2 failed. %3")
+                        .arg(contextLabel(*context), summary, lastLines(output, 3)));
+                }
                 if (context) {
-                    context->commitModel->reset();
+                    context->primed = false;
                 }
             });
     connect(session, &RepoSession::snapshotReady, this, [this, session] { onSnapshotReady(session); });
@@ -599,7 +603,8 @@ void MainWindow::activateContext(int index) {
     }
     rebuildTabBar();
     if (m_commitView) {
-        m_commitView->setBusy(m_branchWriteSession == m_session);
+        m_commitView->setBusy(m_branchWriteSession == m_session ||
+                              (m_syncSession == m_session && !m_silentSync));
     }
 
     // A tab restored from the last session carries a path but has no session yet;
@@ -2692,18 +2697,21 @@ void MainWindow::restoreRenderedFileFromView() {
                     .arg(m_renderedPath, revision.left(10)))) {
         return;
     }
-    QString error;
-    if (!m_session->restoreFile(revision, m_renderedPath, /*staged=*/false, &error)) {
-        reportFailure(QStringLiteral("Cannot restore the file"), error);
-        return;
-    }
-    refreshPanels();
-    m_compareBase.clear();
-    m_compareTarget.clear();
-    m_compareMode = CompareMode::TwoDot;
-    m_compareLabel.clear();
-    renderFile(m_renderedPath, /*workingTree=*/true, /*staged=*/false);
-    setStatus(QStringLiteral("Restored %1 from %2.").arg(m_renderedPath, revision.left(10)));
+    queueWrite(QStringLiteral("Cannot restore the file"),
+        [revision, path = m_renderedPath](RepoSession& s, QString* error) {
+            return s.restoreFile(revision, path, false, error);
+        },
+        [this, revision, path = m_renderedPath, token = m_documentToken](bool ok) {
+            if (!ok || token != m_documentToken) {
+                return;
+            }
+            m_compareBase.clear();
+            m_compareTarget.clear();
+            m_compareMode = CompareMode::TwoDot;
+            m_compareLabel.clear();
+            renderFile(path, true, false);
+            setStatus(QStringLiteral("Restored %1 from %2.").arg(path, revision.left(10)));
+        });
 }
 
 void MainWindow::showBlameFor(const QString& path) {
@@ -2808,16 +2816,15 @@ void MainWindow::editSparseCheckout() {
     const QStringList chosen = dialog.action() == SparseCheckoutDialog::Action::Disable
                                    ? QStringList{}
                                    : dialog.chosenDirectories();
-    QString error;
-    if (!m_session->setSparseCheckout(chosen, &error)) {
-        QMessageBox::warning(this, QStringLiteral("Sparse checkout failed"), error);
-        return;
-    }
-    refreshPanels();
-    notify(NotificationLog::Success,
-           chosen.isEmpty()
-               ? QStringLiteral("Sparse checkout disabled; the whole tree is checked out.")
-               : QStringLiteral("Sparse checkout: keeping %1.").arg(chosen.join(QStringLiteral(", "))));
+    runBranchWrite(QStringLiteral("Sparse checkout failed"), QStringLiteral("Updating checkout…"),
+        [chosen](RepoSession& session, QString* error) {
+            return session.setSparseCheckout(chosen, error);
+        },
+        [this, chosen] {
+            notify(NotificationLog::Success, chosen.isEmpty()
+                ? QStringLiteral("Sparse checkout disabled. The whole tree is checked out.")
+                : QStringLiteral("Sparse checkout: keeping %1.").arg(chosen.join(QStringLiteral(", "))));
+        });
 }
 
 void MainWindow::applyProfile(const GitProfile& profile) {
@@ -2891,32 +2898,31 @@ void MainWindow::openGitFlow() {
     if (dialog.exec() != QDialog::Accepted) {
         return;
     }
-    QString error;
-    bool ok = false;
-    QString what;
+    const QString kind = dialog.kind();
+    const QString name = dialog.name();
     switch (dialog.action()) {
     case GitFlowDialog::Action::Initialize:
-        ok = m_session->initGitflow(dialog.masterBranch(), dialog.developBranch(), &error);
-        what = QStringLiteral("Gitflow initialised.");
+        runBranchWrite(QStringLiteral("Gitflow"), QStringLiteral("Initializing Gitflow…"),
+            [master = dialog.masterBranch(), develop = dialog.developBranch()](RepoSession& s, QString* error) {
+                return s.initGitflow(master, develop, error);
+            },
+            [this] { notify(NotificationLog::Success, QStringLiteral("Gitflow initialised.")); });
         break;
     case GitFlowDialog::Action::Start:
-        ok = m_session->gitflowStart(dialog.kind(), dialog.name(), &error);
-        what = QStringLiteral("Started %1 %2.").arg(dialog.kind(), dialog.name());
+        runBranchWrite(QStringLiteral("Gitflow"), QStringLiteral("Starting %1…").arg(name),
+            [kind, name](RepoSession& s, QString* error) { return s.gitflowStart(kind, name, error); },
+            [this, kind, name] { notify(NotificationLog::Success, QStringLiteral("Started %1 %2.").arg(kind, name)); });
         break;
     case GitFlowDialog::Action::Finish:
-        ok = m_session->gitflowFinish(dialog.kind(), dialog.name(), dialog.version(), &error);
-        what = QStringLiteral("Finished %1 %2.").arg(dialog.kind(), dialog.name());
+        runBranchWrite(QStringLiteral("Gitflow"), QStringLiteral("Finishing %1…").arg(name),
+            [kind, name, version = dialog.version()](RepoSession& s, QString* error) {
+                return s.gitflowFinish(kind, name, version, error);
+            },
+            [this, kind, name] { notify(NotificationLog::Success, QStringLiteral("Finished %1 %2.").arg(kind, name)); });
         break;
     case GitFlowDialog::Action::None:
         return;
     }
-    if (!ok) {
-        QMessageBox::warning(this, QStringLiteral("Gitflow"), error);
-        return;
-    }
-    refreshHistory();
-    refreshPanels();
-    notify(NotificationLog::Success, what);
 }
 
 void MainWindow::openLfs() {
@@ -2940,10 +2946,8 @@ void MainWindow::openLfs() {
             return;
         }
 
-        // The network operations are the only ones that must not block the GUI; they
-        // run on a worker and the dialog closes while they do.
         if (action == LfsDialog::Action::Fetch || action == LfsDialog::Action::Pull ||
-            action == LfsDialog::Action::Push) {
+            action == LfsDialog::Action::Push || action == LfsDialog::Action::Prune) {
             if (m_lfsRunning) {
                 setStatus(QStringLiteral("An LFS operation is already running."));
                 return;
@@ -2953,6 +2957,8 @@ void MainWindow::openLfs() {
                 task = LfsTask::Pull;
             } else if (action == LfsDialog::Action::Push) {
                 task = LfsTask::Push;
+            } else if (action == LfsDialog::Action::Prune) {
+                task = LfsTask::Prune;
             }
             m_lfsRunning = true;
             if (m_commitView) {
@@ -2976,14 +2982,10 @@ void MainWindow::openLfs() {
             ok = m_session->lfsUntrack(dialog.pattern(), &error);
             break;
         case LfsDialog::Action::Checkout:
-            ok = m_session->lfsCheckout(&error);
-            break;
-        case LfsDialog::Action::Prune: {
-            const SyncResult result = m_session->lfsBlocking(LfsTask::Prune, {}, {});
-            ok = result.ok;
-            error = QString::fromStdString(result.output);
-            break;
-        }
+            queueWrite(QStringLiteral("LFS checkout failed"),
+                       [](RepoSession& s, QString* error) { return s.lfsCheckout(error); });
+            return;
+        case LfsDialog::Action::Prune:
         case LfsDialog::Action::Fetch:
         case LfsDialog::Action::Pull:
         case LfsDialog::Action::Push:
@@ -3145,18 +3147,22 @@ QStringList MainWindow::dateFormatForDiagnostics(const QString& key) {
 }
 
 void MainWindow::amendSelectedCommitMessage(const QString& message) {
-    QString error;
-    if (!m_session->amendHeadMessage(message, &error)) {
-        QMessageBox::warning(this, QStringLiteral("Cannot amend the commit"), error);
-        return;
-    }
-    // The amended commit is a new object with a new hash, so the old one is gone
-    // from the graph: follow HEAD rather than the id we came in with.
-    m_selectedCommitId = QString::fromStdString(m_session->info().headId);
-    refreshHistory();
-    refreshPanels();
-    showCommitFiles(m_selectedCommitId);
-    setStatus(QStringLiteral("Commit message amended."));
+    auto head = std::make_shared<QString>();
+    runBranchWrite(QStringLiteral("Cannot amend the commit"), QStringLiteral("Amending…"),
+        [message, head](RepoSession& session, QString* error) {
+            if (!session.amendHeadMessage(message, error)) {
+                return false;
+            }
+            *head = QString::fromStdString(session.info().headId);
+            return true;
+        },
+        [this, head, selected = m_selectedCommitId] {
+            if (m_selectedCommitId == selected) {
+                m_selectedCommitId = *head;
+                showCommitFiles(*head);
+            }
+            setStatus(QStringLiteral("Commit message amended."));
+        });
 }
 
 void MainWindow::verifyCommitSignature(const QString& commitId) {
@@ -3669,7 +3675,7 @@ void MainWindow::restoreSelectionAfterReload() {
 }
 
 void MainWindow::onRepositoryFilesChanged(bool gitState) {
-    if (!m_session->isOpen() || m_syncRunning || m_maintenanceRunning || m_branchWriteSession == m_session) {
+    if (!m_session->isOpen() || m_syncSession == m_session || m_maintenanceRunning || m_branchWriteSession == m_session) {
         return;
     }
     // The refresh compares the refs with what the history was read for, and reloads
@@ -3683,19 +3689,6 @@ void MainWindow::setStatus(const QString& text) {
     statusBar()->showMessage(text);
 }
 
-void MainWindow::runWrite(const QString& what, const std::function<bool(QString*)>& action,
-                          bool resetHistory) {
-    QString error;
-    if (!action(&error)) {
-        QMessageBox::warning(this, what, error);
-        return;
-    }
-    if (resetHistory) {
-        refreshHistory();
-    }
-    refreshPanels();
-}
-
 void MainWindow::runCheckout(const QString& what, const QString& target,
                              std::function<bool(RepoSession&, QString*)> action,
                              std::function<void()> done) {
@@ -3705,7 +3698,7 @@ void MainWindow::runCheckout(const QString& what, const QString& target,
 
 void MainWindow::runBranchWrite(const QString& what, const QString& progress,
                                 std::function<bool(RepoSession&, QString*)> action,
-                                std::function<void()> done) {
+                                std::function<void()> done, const QString& pushRemote) {
     if (!m_asyncReads) {
         QString error;
         if (!action(*m_session, &error)) {
@@ -3717,10 +3710,14 @@ void MainWindow::runBranchWrite(const QString& what, const QString& progress,
         if (done) {
             done();
         }
+        if (!pushRemote.isEmpty()) {
+            startSync(SyncKind::Push);
+        }
         return;
     }
-    if (m_branchWriteSession || m_preflightRunning || writesPending()) {
-        setStatus(QStringLiteral("A branch operation is still running."));
+    if (!m_session || !m_session->isOpen() || m_branchWriteSession || m_preflightRunning || writesPending() ||
+        (m_syncSession && (m_syncSession == m_session || !pushRemote.isEmpty()))) {
+        setStatus(QStringLiteral("Wait for the current operation to finish."));
         return;
     }
     m_branchWriteSession = m_session;
@@ -3738,18 +3735,25 @@ void MainWindow::runBranchWrite(const QString& what, const QString& progress,
             outcome.ok = action(s, &outcome.error);
             return outcome;
         },
-        [this, session, what, done = std::move(done)](Outcome outcome) {
+        [this, session, what, pushRemote, done = std::move(done)](Outcome outcome) {
             if (!session || session != m_branchWriteSession) {
                 return;
             }
             m_branchWriteSession.clear();
-            m_commitView->setBusy(false);
+            m_commitView->setBusy(m_syncSession == m_session && !m_silentSync);
             RepoContext* context = contextOf(session);
             if (!context) {
                 return;
             }
+            if (outcome.ok && !pushRemote.isEmpty()) {
+                m_syncSession = session;
+                m_silentSync = false;
+                updateSyncActions();
+                m_commitView->setBusy(context == active());
+                session->requestSync(SyncKind::Push, pushRemote, {}, m_pullMode);
+            }
             if (context != active()) {
-                context->commitModel->reset();
+                context->primed = false;
                 if (!outcome.ok) {
                     notify(NotificationLog::Error, what + QStringLiteral(": ") + outcome.error);
                 }
@@ -3761,10 +3765,14 @@ void MainWindow::runBranchWrite(const QString& what, const QString& progress,
                 reportFailure(what, outcome.error);
                 return;
             }
-            refreshHistory();
             refreshPanels();
             if (done) {
                 done();
+            } else {
+                setStatus(QString());
+            }
+            if (!pushRemote.isEmpty()) {
+                setStatus(QStringLiteral("Committed locally. Pushing to %1…").arg(pushRemote));
             }
         });
 }
@@ -3780,7 +3788,18 @@ void MainWindow::checkoutLocalBranch(const QString& name) {
         });
 }
 
+bool MainWindow::indexWriteBlocked() {
+    if (m_branchWriteSession != m_session && (m_syncSession != m_session || m_silentSync)) {
+        return false;
+    }
+    setStatus(QStringLiteral("Wait for the current operation to finish."));
+    return true;
+}
+
 void MainWindow::applyToFiles(const QStringList& paths, StageOp op) {
+    if (indexWriteBlocked()) {
+        return;
+    }
     if (paths.isEmpty() || !m_session || !m_session->isOpen()) {
         return;
     }
@@ -3820,8 +3839,7 @@ void MainWindow::applyToFiles(const QStringList& paths, StageOp op) {
 void MainWindow::queueWrite(const QString& failureTitle,
                                 std::function<bool(RepoSession&, QString*)> action,
                                 std::function<void(bool)> done) {
-    if (m_branchWriteSession == m_session) {
-        setStatus(QStringLiteral("Wait for the branch operation to finish."));
+    if (indexWriteBlocked()) {
         if (done) {
             done(false);
         }
@@ -3846,11 +3864,15 @@ void MainWindow::runNextWrite() {
     const auto finish = [this, write](bool ok, const QString& error) {
         m_writeRunning = false;
         if (!ok) {
-            reportFailure(write.failureTitle, error);
+            if (write.session == m_session) {
+                reportFailure(write.failureTitle, error);
+            } else {
+                notify(NotificationLog::Error, write.failureTitle + QStringLiteral(": ") + error);
+            }
         }
         // Refresh either way: some paths may have gone through before one failed,
         // and the panel must show what the repository actually holds.
-        if (m_writes.empty() && write.session == m_session) {
+        if (write.session == m_session && m_writes.empty()) {
             refreshPanels();
         }
         if (write.done && write.session == m_session) {
@@ -3961,30 +3983,27 @@ void MainWindow::revealFileAfterRefresh(const QString& path, bool staged) {
 }
 
 void MainWindow::commitStaged(const QString& message) {
-    QString error;
-    QString newId;
-    const bool sign = m_details && m_details->signCommit();
-    const bool amend = m_details && m_details->amendRequested();
-    const bool push = m_details && m_details->pushAfterCommit();
-    const bool ok = amend ? m_session->amendHead(message, sign, &newId, &error)
-                          : m_session->createCommit(message, sign, &newId, &error);
-    if (!ok) {
-        reportFailure(amend ? QStringLiteral("Cannot amend the commit")
-                            : QStringLiteral("Cannot commit"),
-                      error);
-        return;
-    }
-    // The new commit is HEAD; nothing is selected in the graph, and the commit
-    // panel goes back to the working tree, which is now clean.
-    m_selectedCommitId.clear();
-    refreshHistory();
-    m_details->clearCommitMessage();
-    refreshPanels();
-    setStatus(amend ? QStringLiteral("Amended %1").arg(newId.left(7))
-                    : QStringLiteral("Committed %1").arg(newId.left(7)));
-    if (push) {
-        startSync(SyncKind::Push);
-    }
+    const bool sign = m_details->signCommit();
+    const bool amend = m_details->amendRequested();
+    const bool push = m_details->pushAfterCommit();
+    const QString remote = push ? currentSyncRemote() : QString();
+    auto id = std::make_shared<QString>();
+    runBranchWrite(amend ? QStringLiteral("Cannot amend the commit") : QStringLiteral("Cannot commit"),
+        amend ? QStringLiteral("Amending…") : QStringLiteral("Committing…"),
+        [message, sign, amend, id](RepoSession& session, QString* error) {
+            return amend ? session.amendHead(message, sign, id.get(), error)
+                         : session.createCommit(message, sign, id.get(), error);
+        },
+        [this, message, amend, push, remote, id] {
+            if (m_details->commitMessage() == message) {
+                m_details->clearCommitMessage();
+            }
+            setStatus(amend ? QStringLiteral("Amended %1").arg(id->left(7))
+                            : QStringLiteral("Committed %1").arg(id->left(7)));
+            if (push && remote.isEmpty()) {
+                notify(NotificationLog::Warning, QStringLiteral("Committed locally. No remote configured."));
+            }
+        }, remote);
 }
 
 QString MainWindow::headCommitMessage() const {
@@ -4018,16 +4037,19 @@ void MainWindow::discardAllChanges() {
                                "untracked files? This cannot be undone."))) {
         return;
     }
-    QString error;
-    if (!m_session->discardAllChanges(&error)) {
-        reportFailure(QStringLiteral("Cannot discard the changes"), error);
-        return;
-    }
-    refreshPanels();
-    setStatus(QStringLiteral("Discarded all changes."));
+    queueWrite(QStringLiteral("Cannot discard the changes"),
+               [](RepoSession& session, QString* error) { return session.discardAllChanges(error); },
+               [this](bool ok) {
+                   if (ok) {
+                       setStatus(QStringLiteral("Discarded all changes."));
+                   }
+               });
 }
 
 void MainWindow::stashAllChanges(const QString& message) {
+    if (indexWriteBlocked()) {
+        return;
+    }
     if (!m_session || !m_session->isOpen()) {
         return;
     }
@@ -4192,6 +4214,9 @@ void MainWindow::onIgnoreRequested(const QStringList& paths, const QString& scop
 }
 
 void MainWindow::stageAllChanges() {
+    if (indexWriteBlocked()) {
+        return;
+    }
     if (!m_session || !m_session->isOpen()) {
         return;
     }
@@ -4219,34 +4244,30 @@ void MainWindow::undoLastOperation() {
     if (!m_session->isOpen()) {
         return;
     }
-    QString label;
-    QString error;
-    if (!m_session->undo(&label, &error)) {
-        reportFailure(QStringLiteral("Cannot undo"), error);
-        return;
-    }
-    // The tip moved, so the graph is stale and the selected commit may no longer
-    // be there at all.
-    m_selectedCommitId.clear();
-    refreshHistory();
-    refreshPanels();
-    setStatus(QStringLiteral("Undid %1").arg(label));
+    auto label = std::make_shared<QString>();
+    runBranchWrite(QStringLiteral("Cannot undo"), QStringLiteral("Undoing…"),
+        [label](RepoSession& session, QString* error) { return session.undo(label.get(), error); },
+        [this, label, selected = m_selectedCommitId] {
+            if (m_selectedCommitId == selected) {
+                m_selectedCommitId.clear();
+            }
+            setStatus(QStringLiteral("Undid %1").arg(*label));
+        });
 }
 
 void MainWindow::redoLastOperation() {
     if (!m_session->isOpen()) {
         return;
     }
-    QString label;
-    QString error;
-    if (!m_session->redo(&label, &error)) {
-        reportFailure(QStringLiteral("Cannot redo"), error);
-        return;
-    }
-    m_selectedCommitId.clear();
-    refreshHistory();
-    refreshPanels();
-    setStatus(QStringLiteral("Redid %1").arg(label));
+    auto label = std::make_shared<QString>();
+    runBranchWrite(QStringLiteral("Cannot redo"), QStringLiteral("Redoing…"),
+        [label](RepoSession& session, QString* error) { return session.redo(label.get(), error); },
+        [this, label, selected = m_selectedCommitId] {
+            if (m_selectedCommitId == selected) {
+                m_selectedCommitId.clear();
+            }
+            setStatus(QStringLiteral("Redid %1").arg(*label));
+        });
 }
 
 void MainWindow::buildCommands() {
@@ -5729,12 +5750,7 @@ void MainWindow::onCommitContextMenu(const QString& commitId, const QPoint& glob
         }
         QAction* chosen = wipMenu.exec(globalPos);
         if (chosen == stageAll) {
-            QString error;
-            if (!m_session->stageAll(&error)) {
-                reportFailure(QStringLiteral("Cannot stage the changes"), error);
-                return;
-            }
-            refreshPanels();
+            stageAllChanges();
         } else if (chosen == open) {
             openWorktree(worktreePath);
         }
@@ -6046,12 +6062,11 @@ void MainWindow::dispatchCommitMenuAction(const QString& key, const QString& com
     } else if (key == QLatin1String("set-upstream")) {
         setUpstreamInteractive();
     } else if (key == QLatin1String("fast-forward")) {
-        runWrite(QStringLiteral("Fast-forward failed"),
-                 [&](QString* error) {
-                     return m_session->fastForwardBranch(current, commitId, error);
-                 },
-                 true);
-        setStatus(QStringLiteral("Fast-forwarded %1 to %2.").arg(current, commitId.left(7)));
+        runBranchWrite(QStringLiteral("Fast-forward failed"), QStringLiteral("Fast-forwarding…"),
+            [current, commitId](RepoSession& session, QString* error) {
+                return session.fastForwardBranch(current, commitId, error);
+            },
+            [this, current, commitId] { setStatus(QStringLiteral("Fast-forwarded %1 to %2.").arg(current, commitId.left(7))); });
     } else if (key == QLatin1String("merge")) {
         mergeBranchInto(labelBranch, current);
     } else if (key == QLatin1String("rebase")) {
@@ -6206,11 +6221,11 @@ void MainWindow::createBranchAtCommit(const QString& commitId) {
     if (!accepted || name.trimmed().isEmpty()) {
         return;
     }
-    runWrite(QStringLiteral("Cannot create branch"),
-             [&](QString* error) {
-                 return m_session->createBranch(name.trimmed(), commitId, error);
-             });
-    setStatus(QStringLiteral("Branch %1 created at %2.").arg(name.trimmed(), commitId.left(7)));
+    runBranchWrite(QStringLiteral("Cannot create branch"), QStringLiteral("Creating branch…"),
+        [name, commitId](RepoSession& session, QString* error) {
+            return session.createBranch(name.trimmed(), commitId, error);
+        },
+        [this, name, commitId] { setStatus(QStringLiteral("Branch %1 created at %2.").arg(name.trimmed(), commitId.left(7))); });
 }
 
 void MainWindow::createTagAtCommit(const QString& commitId) {
@@ -6222,11 +6237,11 @@ void MainWindow::createTagAtCommit(const QString& commitId) {
     if (!accepted || name.trimmed().isEmpty()) {
         return;
     }
-    runWrite(QStringLiteral("Cannot create tag"),
-             [&](QString* error) {
-                 return m_session->createTag(name.trimmed(), commitId, QString(), error);
-             });
-    setStatus(QStringLiteral("Tag %1 created at %2.").arg(name.trimmed(), commitId.left(7)));
+    runBranchWrite(QStringLiteral("Cannot create tag"), QStringLiteral("Creating tag…"),
+        [name, commitId](RepoSession& session, QString* error) {
+            return session.createTag(name.trimmed(), commitId, QString(), error);
+        },
+        [this, name, commitId] { setStatus(QStringLiteral("Tag %1 created at %2.").arg(name.trimmed(), commitId.left(7))); });
 }
 
 void MainWindow::renameBranchInteractive(const QString& from) {
@@ -6237,11 +6252,11 @@ void MainWindow::renameBranchInteractive(const QString& from) {
     if (!accepted || name.trimmed().isEmpty() || name.trimmed() == from) {
         return;
     }
-    runWrite(QStringLiteral("Cannot rename branch"),
-             [&](QString* error) {
-                 return m_session->renameBranch(from, name.trimmed(), error);
-             });
-    setStatus(QStringLiteral("Branch %1 renamed to %2.").arg(from, name.trimmed()));
+    runBranchWrite(QStringLiteral("Cannot rename branch"), QStringLiteral("Renaming branch…"),
+        [from, name](RepoSession& session, QString* error) {
+            return session.renameBranch(from, name.trimmed(), error);
+        },
+        [this, from, name] { setStatus(QStringLiteral("Branch %1 renamed to %2.").arg(from, name.trimmed())); });
 }
 
 void MainWindow::removeBranchByName(const QString& name) {
@@ -6261,17 +6276,11 @@ void MainWindow::removeBranchByName(const QString& name) {
     // The question above was the consent. The engine refuses to drop commits that
     // nothing else reaches, so a yes here has to be able to mean yes — asking a
     // second time after the refusal would be asking the reader to repeat themselves.
-    QString error;
-    bool deleted = m_session->deleteBranch(name, &error);
-    if (!deleted) {
-        deleted = m_session->deleteBranchForced(name, &error);
-    }
-    if (!deleted) {
-        QMessageBox::warning(this, QStringLiteral("Cannot delete branch"), error);
-        return;
-    }
-    refreshPanels();
-    setStatus(QStringLiteral("Branch %1 deleted.").arg(name));
+    runBranchWrite(QStringLiteral("Cannot delete branch"), QStringLiteral("Deleting branch…"),
+        [name](RepoSession& session, QString* error) {
+            return session.deleteBranch(name, error) || session.deleteBranchForced(name, error);
+        },
+        [this, name] { setStatus(QStringLiteral("Branch %1 deleted.").arg(name)); });
 }
 
 QString MainWindow::rootBelow(const std::vector<Oid>& commits) const {
@@ -6357,26 +6366,28 @@ SelectionPlan MainWindow::selectionPlan(const std::vector<Oid>& selection) const
 }
 
 void MainWindow::cherryPickOntoHead(const std::vector<QString>& oldestFirst) {
-    QString error;
-    QString created;
-    if (!m_session->cherryPick(oldestFirst, &created, &error)) {
-        refreshHistory();
-        refreshPanels();
-        if (!m_session->conflicts().empty()) {
-            showConflictsPage();
-            setStatus(QStringLiteral("Picking %1 commit(s) stopped on conflicts — %2 file(s) need you.")
-                          .arg(oldestFirst.size())
-                          .arg(m_session->conflicts().size()));
-            return;
-        }
-        reportFailure(QStringLiteral("Cherry pick"), error);
-        return;
-    }
-    refreshHistory();
-    refreshPanels();
-    setStatus(QStringLiteral("Cherry-picked %1 commit(s), newest is %2.")
-                  .arg(oldestFirst.size())
-                  .arg(created.left(7)));
+    auto created = std::make_shared<QString>();
+    auto conflicts = std::make_shared<int>(0);
+    runBranchWrite(QStringLiteral("Cherry pick"), QStringLiteral("Cherry-picking…"),
+        [oldestFirst, created, conflicts](RepoSession& s, QString* error) {
+            if (s.cherryPick(oldestFirst, created.get(), error)) {
+                return true;
+            }
+            *conflicts = static_cast<int>(s.conflicts().size());
+            return *conflicts > 0;
+        },
+        [this, oldestFirst, created, conflicts] {
+            if (*conflicts) {
+                showConflictsPage();
+                setStatus(QStringLiteral("Picking %1 commit(s) stopped on conflicts — %2 file(s) need you.")
+                              .arg(oldestFirst.size()).arg(*conflicts));
+            } else if (oldestFirst.size() == 1) {
+                setStatus(QStringLiteral("Cherry-picked %1 as %2.").arg(oldestFirst.front().left(7), created->left(7)));
+            } else {
+                setStatus(QStringLiteral("Cherry-picked %1 commit(s), newest is %2.")
+                              .arg(oldestFirst.size()).arg(created->left(7)));
+            }
+        });
 }
 
 void MainWindow::applyCommitsToWorkingTree(const QStringList& newestFirst) {
@@ -6441,43 +6452,41 @@ void MainWindow::pickCommitsOntoBranch(const QStringList& newestFirst, const QSt
     }
     // Not checked out: the picks are merged in memory and the branch moves, with the
     // working tree and the current branch left alone.
-    PickOntoResult result;
-    QString error;
-    if (!m_session->cherryPickOnto(branch, oldestFirst, &result, &error)) {
-        reportFailure(QStringLiteral("Cannot cherry-pick onto %1").arg(branch), error);
-        return;
-    }
-    if (result.needsCheckout) {
-        QString why = QString::fromStdString(result.reason);
-        if (!result.conflicts.empty()) {
-            QStringList paths;
-            for (const std::string& path : result.conflicts) {
-                paths << QString::fromStdString(path);
+    auto picked = std::make_shared<PickOntoResult>();
+    runBranchWrite(QStringLiteral("Cannot cherry-pick onto %1").arg(branch),
+        QStringLiteral("Cherry-picking onto %1…").arg(branch),
+        [branch, oldestFirst, picked](RepoSession& s, QString* error) {
+            return s.cherryPickOnto(branch, oldestFirst, picked.get(), error);
+        },
+        [this, branch, oldestFirst, picked] {
+            const auto& result = *picked;
+            if (result.needsCheckout) {
+                QString why = QString::fromStdString(result.reason);
+                if (!result.conflicts.empty()) {
+                    QStringList paths;
+                    for (const std::string& path : result.conflicts) {
+                        paths << QString::fromStdString(path);
+                    }
+                    why += QStringLiteral(":\n") + paths.mid(0, 8).join(QLatin1Char('\n'));
+                }
+                if (!askYes(QStringLiteral("Cherry-pick onto %1").arg(branch),
+                            QStringLiteral("%1\n\nCheck out %2 and cherry-pick there? A conflict opens "
+                                           "in the merge editor.")
+                                .arg(why, branch))) {
+                    setStatus(QStringLiteral("Nothing was picked onto %1.").arg(branch));
+                    return;
+                }
+                runCheckout(QStringLiteral("Cannot check out %1").arg(branch), branch,
+                    [branch](RepoSession& s, QString* error) { return s.checkoutBranch(branch, error); },
+                    [this, oldestFirst] { cherryPickOntoHead(oldestFirst); });
+                return;
             }
-            why += QStringLiteral(":\n") + paths.mid(0, 8).join(QLatin1Char('\n'));
-        }
-        if (!askYes(QStringLiteral("Cherry-pick onto %1").arg(branch),
-                    QStringLiteral("%1\n\nCheck out %2 and cherry-pick there? A conflict opens "
-                                   "in the merge editor.")
-                        .arg(why, branch))) {
-            setStatus(QStringLiteral("Nothing was picked onto %1.").arg(branch));
-            return;
-        }
-        QString checkoutError;
-        if (!m_session->checkoutBranch(branch, &checkoutError)) {
-            reportFailure(QStringLiteral("Cannot check out %1").arg(branch), checkoutError);
-            return;
-        }
-        cherryPickOntoHead(oldestFirst);
-        return;
-    }
-    refreshHistory();
-    refreshPanels();
-    QString status = QStringLiteral("Cherry-picked %1 commit(s) onto %2.").arg(result.picked).arg(branch);
-    if (result.empty > 0) {
-        status += QStringLiteral(" %1 were already there.").arg(result.empty);
-    }
-    setStatus(status);
+            QString status = QStringLiteral("Cherry-picked %1 commit(s) onto %2.").arg(result.picked).arg(branch);
+            if (result.empty > 0) {
+                status += QStringLiteral(" %1 were already there.").arg(result.empty);
+            }
+            setStatus(status);
+        });
 }
 
 void MainWindow::runSelectionOperation(SelectionOperation operation,
@@ -6681,39 +6690,22 @@ QStringList MainWindow::runSelectionForDiagnostics(const QVector<int>& rows,
 }
 
 void MainWindow::cherryPickCommit(const QString& commitId) {
-    QString error;
-    QString created;
-    if (!m_session->cherryPick({commitId}, &created, &error)) {
-        QMessageBox::warning(this, QStringLiteral("Cherry pick"), error);
-        // A failed cherry-pick leaves conflicts in the index, so go where they
-        // can be resolved rather than leaving the user staring at the graph.
-        refreshHistory();
-        refreshPanels();
-        if (!m_session->conflicts().empty()) {
-            showConflictsPage();
-        }
-        return;
-    }
-    refreshHistory();
-    refreshPanels();
-    setStatus(QStringLiteral("Cherry-picked %1 as %2.").arg(commitId.left(7), created.left(7)));
+    cherryPickOntoHead({commitId});
 }
 
 void MainWindow::revertCommit(const QString& commitId) {
-    QString error;
-    QString created;
-    if (!m_session->revertCommit(commitId, &created, &error)) {
-        QMessageBox::warning(this, QStringLiteral("Revert"), error);
-        refreshHistory();
-        refreshPanels();
-        if (!m_session->conflicts().empty()) {
-            showConflictsPage();
-        }
-        return;
-    }
-    refreshHistory();
-    refreshPanels();
-    setStatus(QStringLiteral("Reverted %1 as %2.").arg(commitId.left(7), created.left(7)));
+    auto created = std::make_shared<QString>();
+    runBranchWrite(QStringLiteral("Revert"), QStringLiteral("Reverting…"),
+        [commitId, created](RepoSession& s, QString* error) {
+            return s.revertCommit(commitId, created.get(), error) || !s.conflicts().empty();
+        },
+        [this, created, commitId] {
+            if (created->isEmpty()) {
+                showConflictsPage();
+                return;
+            }
+            setStatus(QStringLiteral("Reverted %1 as %2.").arg(commitId.left(7), created->left(7)));
+        });
 }
 
 void MainWindow::rewriteCommitInHistory(const QString& commitId, RewriteAction action) {
@@ -6933,17 +6925,13 @@ void MainWindow::amendStoppedRebaseCommit() {
         setStatus(QStringLiteral("No rebase is stopped to amend."));
         return;
     }
-    bool amended = true;
-    runWrite(QStringLiteral("Cannot amend the stopped commit"),
-             [&](QString* inner) {
-                 amended = m_session->amendStoppedCommit(QString(), inner);
-                 return amended;
-             });
-    if (!amended) {
-        return;
-    }
-    refreshPanels();
-    setStatus(QStringLiteral("Stopped commit amended — continue the rebase when ready."));
+    runBranchWrite(QStringLiteral("Cannot amend the stopped commit"), QStringLiteral("Amending…"),
+        [](RepoSession& session, QString* error) {
+            return session.amendStoppedCommit(QString(), error);
+        },
+        [this] {
+            setStatus(QStringLiteral("Stopped commit amended — continue the rebase when ready."));
+        });
 }
 
 QStringList MainWindow::rebaseAmendForDiagnostics(const QString& message) {
@@ -7130,9 +7118,11 @@ void MainWindow::resetCurrentBranchTo(const QString& commitId, ResetMode mode) {
             return;
         }
     }
-    runWrite(QStringLiteral("Cannot reset"),
-             [&](QString* error) { return m_session->resetTo(commitId, mode, error); }, true);
-    setStatus(QStringLiteral("“%1” reset to %2.").arg(current, commitId.left(7)));
+    runBranchWrite(QStringLiteral("Cannot reset"), QStringLiteral("Resetting…"),
+        [commitId, mode](RepoSession& session, QString* error) {
+            return session.resetTo(commitId, mode, error);
+        },
+        [this, current, commitId] { setStatus(QStringLiteral("“%1” reset to %2.").arg(current, commitId.left(7))); });
 }
 
 void MainWindow::savePatchForCommit(const QString& commitId) {
@@ -7172,22 +7162,21 @@ void MainWindow::applyPatchInteractive() {
     if (path.isEmpty()) {
         return;
     }
-    bool mailbox = false;
-    QString error;
-    if (!m_session->applyPatch(path, &mailbox, &error)) {
-        QMessageBox::warning(this, QStringLiteral("Apply patch"), error);
-        return;
-    }
-    if (mailbox) {
-        refreshHistory();
-        refreshPanels();
-        setStatus(QStringLiteral("Applied %1 as commits.").arg(QFileInfo(path).fileName()));
-    } else {
-        refreshPanels();
-        showWorkingTreeChanges();
-        setStatus(QStringLiteral("Applied %1 to the working tree — review and commit.")
-                      .arg(QFileInfo(path).fileName()));
-    }
+    auto mailbox = std::make_shared<bool>(false);
+    runBranchWrite(QStringLiteral("Apply patch"), QStringLiteral("Applying patch…"),
+        [path, mailbox](RepoSession& s, QString* error) { return s.applyPatch(path, mailbox.get(), error); },
+        [this, path, mailbox] {
+            if (*mailbox) {
+                setStatus(QStringLiteral("Applied %1 as commits.").arg(QFileInfo(path).fileName()));
+            } else {
+                m_selectedCommitId.clear();
+                if (!m_asyncReads) {
+                    showWorkingTreeChanges();
+                }
+                setStatus(QStringLiteral("Applied %1 to the working tree — review and commit.")
+                              .arg(QFileInfo(path).fileName()));
+            }
+        });
 }
 
 namespace {
@@ -7328,10 +7317,10 @@ void MainWindow::createBranchFromSelection() {
                                  QStringLiteral("The repository has no commits yet."));
         return;
     }
-    runWrite(QStringLiteral("Cannot create branch"),
-             [&](QString* error) { return m_session->createBranch(name.trimmed(), target, error); },
-             false);
-    refreshRefs();
+    runBranchWrite(QStringLiteral("Cannot create branch"), QStringLiteral("Creating branch…"),
+        [name, target](RepoSession& session, QString* error) {
+            return session.createBranch(name.trimmed(), target, error);
+        });
 }
 
 void MainWindow::deleteSelectedBranch() {
@@ -7360,19 +7349,28 @@ void MainWindow::deleteMergedBranches() {
     if (!m_session->isOpen()) {
         return;
     }
-    const QString target = m_session->targetBranch();
-    const QStringList names = m_session->branchesMergedInto(target);
-    if (names.isEmpty()) {
-        const QString against = target.isEmpty()
-                                    ? QStringLiteral("the current branch")
-                                    : target.section(QLatin1Char('/'), -1);
-        QMessageBox::information(
-            this, QStringLiteral("Delete merged branches"),
-            QStringLiteral("Every local branch carries commits that %1 does not have.")
-                .arg(against));
-        return;
+    const auto target = m_session->targetBranch();
+    const auto read = [target](RepoSession& s) { return s.branchesMergedInto(target); };
+    const auto confirm = [this, session = QPointer<RepoSession>(m_session), target,
+                          generation = m_commitModel->generation()](const QStringList& names) {
+        if (!session || session != m_session || generation != m_commitModel->generation()) {
+            return;
+        }
+        const auto title = QStringLiteral("Delete merged branches");
+        if (names.isEmpty()) {
+            const QString against = target.isEmpty() ? QStringLiteral("the current branch")
+                                                     : target.section(QLatin1Char('/'), -1);
+            QMessageBox::information(this, title,
+                QStringLiteral("Every local branch carries commits that %1 does not have.").arg(against));
+            return;
+        }
+        deleteBranchesWithConsent(names, target, title);
+    };
+    if (m_asyncReads) {
+        m_session->readAsync<QStringList>(this, read, confirm);
+    } else {
+        confirm(read(*m_session));
     }
-    deleteBranchesWithConsent(names, target, QStringLiteral("Delete merged branches"));
 }
 
 void MainWindow::deleteBranchesWithConsent(const QStringList& names, const QString& base,
@@ -7380,52 +7378,60 @@ void MainWindow::deleteBranchesWithConsent(const QStringList& names, const QStri
     if (!m_session->isOpen() || names.isEmpty()) {
         return;
     }
-    // Asked before the dialog, not after each refusal: a reader about to lose work
-    // deserves to see which branches carry it, and a modal appearing halfway through
-    // a loop reads as a failure rather than as a question.
-    const QStringList unmerged = m_session->unmergedAmong(names, base);
+    const auto read = [names, base](RepoSession& s) { return s.unmergedAmong(names, base); };
+    const auto confirm = [this, session = QPointer<RepoSession>(m_session), names, base, what,
+                          generation = m_commitModel->generation()](const QStringList& unmerged) {
+        if (!session || session != m_session || generation != m_commitModel->generation()) {
+            return;
+        }
+        QStringList shown = names;
+        shown.sort(Qt::CaseInsensitive);
 
-    QStringList shown = names;
-    shown.sort(Qt::CaseInsensitive);
+        QString text = names.size() == 1
+                           ? QStringLiteral("Delete branch “%1”?").arg(shown.front())
+                           : QStringLiteral("Delete %1 branches?").arg(names.size());
+        if (!unmerged.isEmpty()) {
+            text += QStringLiteral("\n\n%1 of them carry commits nothing else reaches; deleting "
+                                   "them loses that work.")
+                        .arg(unmerged.size());
+        }
 
-    QString text = names.size() == 1
-                       ? QStringLiteral("Delete branch “%1”?").arg(shown.front())
-                       : QStringLiteral("Delete %1 branches?").arg(names.size());
-    if (!unmerged.isEmpty()) {
-        text += QStringLiteral("\n\n%1 of them carry commits nothing else reaches; deleting "
-                               "them loses that work.")
-                    .arg(unmerged.size());
-    }
+        QMessageBox box(QMessageBox::Question, what, text, QMessageBox::Yes | QMessageBox::No, this);
+        box.setDefaultButton(QMessageBox::No);
+        if (unmerged.isEmpty()) {
+            box.setDetailedText(shown.join(QLatin1Char('\n')));
+        } else {
+            QStringList lines;
+            lines << QStringLiteral("Will lose commits:") << unmerged;
+            box.setDetailedText(lines.join(QLatin1Char('\n')));
+        }
+        if (box.exec() != QMessageBox::Yes || session != m_session ||
+            generation != m_commitModel->generation()) {
+            return;
+        }
 
-    QMessageBox box(QMessageBox::Question, what, text, QMessageBox::Yes | QMessageBox::No, this);
-    box.setDefaultButton(QMessageBox::No);
-    if (unmerged.isEmpty()) {
-        box.setDetailedText(shown.join(QLatin1Char('\n')));
+        // The question above was the consent, including for the branches that lose
+        // commits. The session still applies force branch by branch, and only to the
+        // ones that are actually unreachable — never as a retry after any failure.
+        const bool force = !unmerged.isEmpty();
+        auto batch = std::make_shared<RepoSession::BranchBatchResult>();
+        setStatus(QStringLiteral("%1…").arg(what));
+        queueWrite(
+            what,
+            [names, base, force, batch](RepoSession& session, QString* error) {
+                return session.deleteBranches(names, base, force, batch.get(), error);
+            },
+            [this, what, batch](bool ok) {
+                if (ok) {
+                    reportBranchBatch(what, *batch);
+                }
+            });
+    };
+    if (m_asyncReads) {
+        m_session->readAsync<QStringList>(this, read, confirm);
     } else {
-        QStringList lines;
-        lines << QStringLiteral("Will lose commits:") << unmerged;
-        box.setDetailedText(lines.join(QLatin1Char('\n')));
+        confirm(read(*m_session));
     }
-    if (box.exec() != QMessageBox::Yes) {
-        return;
-    }
-
-    // The question above was the consent, including for the branches that lose
-    // commits. The session still applies force branch by branch, and only to the
-    // ones that are actually unreachable — never as a retry after any failure.
-    const bool force = !unmerged.isEmpty();
-    auto result = std::make_shared<RepoSession::BranchBatchResult>();
-    setStatus(QStringLiteral("%1…").arg(what));
-    queueWrite(
-        what,
-        [names, base, force, result](RepoSession& session, QString* error) {
-            return session.deleteBranches(names, base, force, result.get(), error);
-        },
-        [this, what, result](bool ok) {
-            if (ok) {
-                reportBranchBatch(what, *result);
-            }
-        });
 }
 
 void MainWindow::reportBranchBatch(const QString& what,
@@ -7556,7 +7562,8 @@ void MainWindow::squashMergeBranch(const QString& source, const QString& target,
 
 void MainWindow::integrateBranches(RefOperation operation, const QString& source,
                                    const QString& target, bool preflightShown) {
-    if (!m_session->isOpen() || m_branchWriteSession || m_preflightRunning || writesPending()) {
+    if (!m_session->isOpen() || m_branchWriteSession || m_preflightRunning || writesPending() ||
+        m_syncSession == m_session) {
         setStatus(QStringLiteral("Wait for the current operation to finish."));
         return;
     }
@@ -7822,7 +7829,11 @@ void MainWindow::reportFailure(const QString& title, const QString& text) {
         setStatus(QStringLiteral("%1: %2").arg(title, text));
         return;
     }
-    QMessageBox::warning(this, title, text);
+    auto* warning = new QMessageBox(QMessageBox::Warning, title, text, QMessageBox::Ok, this);
+    warning->setTextFormat(Qt::PlainText);
+    warning->setAttribute(Qt::WA_DeleteOnClose);
+    warning->setWindowModality(Qt::NonModal);
+    warning->show();
 }
 
 QStringList MainWindow::describeHoverRow(int row) {
@@ -8633,10 +8644,10 @@ void MainWindow::onRefDroppedOnCommit(RefModel::DraggedRef source, QString commi
         if (!named || name.trimmed().isEmpty()) {
             return;
         }
-        runWrite(QStringLiteral("Cannot create branch"), [&](QString* error) {
-            return m_session->createBranch(name.trimmed(), commitId, error);
-        }, false);
-        refreshRefs();
+        runBranchWrite(QStringLiteral("Cannot create branch"), QStringLiteral("Creating branch…"),
+            [name, commitId](RepoSession& session, QString* error) {
+                return session.createBranch(name.trimmed(), commitId, error);
+            });
         return;
     }
 
@@ -8653,14 +8664,16 @@ void MainWindow::onRefDroppedOnCommit(RefModel::DraggedRef source, QString commi
             }
             // Confirmed, so the move may discard the working tree's uncommitted
             // work: that is what the warning said it would do.
-            runWrite(QStringLiteral("Cannot move branch"), [&](QString* error) {
-                return m_session->moveBranchForced(source.shortName, commitId, error);
-            });
+            runBranchWrite(QStringLiteral("Cannot move branch"), QStringLiteral("Moving branch…"),
+                [source, commitId](RepoSession& session, QString* error) {
+                    return session.moveBranchForced(source.shortName, commitId, error);
+                });
             return;
         }
-        runWrite(QStringLiteral("Cannot move branch"), [&](QString* error) {
-            return m_session->moveBranch(source.shortName, commitId, error);
-        });
+        runBranchWrite(QStringLiteral("Cannot move branch"), QStringLiteral("Moving branch…"),
+            [source, commitId](RepoSession& session, QString* error) {
+                return session.moveBranch(source.shortName, commitId, error);
+            });
         return;
     }
 
@@ -8674,8 +8687,8 @@ void MainWindow::onRefDroppedOnCommit(RefModel::DraggedRef source, QString commi
 }
 
 void MainWindow::updateSyncActions() {
-    const bool usable = m_session->isOpen() && !m_remotes.empty() && !m_syncRunning &&
-                        !m_session->info().bare;
+    const bool usable = m_session->isOpen() && !m_remotes.empty() && !m_syncSession &&
+                        !m_session->paths().bare;
     if (m_fetchAction) {
         m_fetchAction->setEnabled(usable);
     }
@@ -8783,20 +8796,20 @@ void MainWindow::setUpstreamInteractive() {
     if (!accepted || upstream.trimmed().isEmpty()) {
         return;
     }
-    runWrite(QStringLiteral("Cannot set upstream"),
-             [&](QString* error) {
-                 return m_session->setUpstream(current, upstream.trimmed(), error);
-             },
-             false);
-    setStatus(QStringLiteral("%1 now follows %2.").arg(current, upstream.trimmed()));
+    runBranchWrite(QStringLiteral("Cannot set upstream"), QStringLiteral("Setting upstream…"),
+        [current, upstream](RepoSession& session, QString* error) {
+            return session.setUpstream(current, upstream.trimmed(), error);
+        },
+        [this, current, upstream] { setStatus(QStringLiteral("%1 now follows %2.").arg(current, upstream.trimmed())); });
 }
 
 void MainWindow::pushTagToRemote(const QString& tag) {
     if (!m_session || !m_session->isOpen() || tag.isEmpty()) {
         return;
     }
-    if (m_syncRunning) {
-        setStatus(QStringLiteral("A network operation is already running."));
+    if (!m_session || !m_session->isOpen() || m_syncSession || m_branchWriteSession ||
+        writesPending() || m_preflightRunning) {
+        setStatus(QStringLiteral("Wait for the current operation to finish."));
         return;
     }
     const QString remote = currentSyncRemote();
@@ -8805,7 +8818,7 @@ void MainWindow::pushTagToRemote(const QString& tag) {
                                  QStringLiteral("This repository has no remote configured."));
         return;
     }
-    m_syncRunning = true;
+    m_syncSession = m_session;
     updateSyncActions();
     setStatus(QStringLiteral("Pushing tag %1 to %2…").arg(tag, remote));
     m_session->requestPushTag(remote, tag);
@@ -8823,9 +8836,11 @@ void MainWindow::deleteTagInteractive(const QString& tag) {
                 QStringLiteral("Delete tag “%1”?\nThe commit it points at stays.").arg(tag))) {
         return;
     }
-    runWrite(QStringLiteral("Cannot delete tag"),
-             [&](QString* error) { return m_session->deleteTag(tag, error); });
-    setStatus(QStringLiteral("Tag %1 deleted.").arg(tag));
+    runBranchWrite(QStringLiteral("Cannot delete tag"), QStringLiteral("Deleting tag…"),
+        [tag](RepoSession& session, QString* error) {
+            return session.deleteTag(tag, error);
+        },
+        [this, tag] { setStatus(QStringLiteral("Tag %1 deleted.").arg(tag)); });
 }
 
 void MainWindow::deleteTagFromRemotesInteractive(const QString& tag) {
@@ -8849,54 +8864,32 @@ void MainWindow::deleteTagFromRemotesInteractive(const QString& tag) {
         return;
     }
 
-    QStringList failed;
-    for (const QString& name : names) {
-        const SyncResult result = m_session->deleteRemoteTagBlocking(name, tag);
-        if (!result.ok) {
-            failed << name;
-        }
-    }
-    if (failed.isEmpty()) {
-        setStatus(QStringLiteral("Tag %1 deleted on %2.").arg(tag, names.join(QStringLiteral(", "))));
-    } else {
-        reportFailure(QStringLiteral("Delete tag on remote"),
-                      QStringLiteral("Could not delete “%1” on: %2")
-                          .arg(tag, failed.join(QStringLiteral(", "))));
-    }
+    runBranchWrite(QStringLiteral("Delete tag on remote"), QStringLiteral("Deleting remote tags…"),
+        [names, tag](RepoSession& session, QString* error) {
+            QStringList failed;
+            for (const QString& name : names) {
+                if (!session.deleteRemoteTagBlocking(name, tag).ok) {
+                    failed << name;
+                }
+            }
+            if (!failed.isEmpty()) {
+                *error = QStringLiteral("Could not delete “%1” on: %2")
+                             .arg(tag, failed.join(QStringLiteral(", ")));
+            }
+            return failed.isEmpty();
+        },
+        [this, names, tag] {
+            setStatus(QStringLiteral("Tag %1 deleted on %2.").arg(tag, names.join(QStringLiteral(", "))));
+        });
 }
 
 void MainWindow::forcePushInteractive() {
-    if (!m_session || !m_session->isOpen()) {
-        return;
-    }
-    if (m_syncRunning) {
-        setStatus(QStringLiteral("A network operation is already running."));
-        return;
-    }
-    if (m_remotes.empty()) {
-        QMessageBox::information(this, QStringLiteral("No remote"),
-                                 QStringLiteral("This repository has no remote configured."));
-        return;
-    }
-    const RepoInfo info = m_session->info();
-    if (info.headBranch.empty() || info.detached) {
-        setStatus(QStringLiteral("Force push needs a branch to be checked out."));
-        return;
-    }
-    const QString branch = QString::fromStdString(info.headBranch);
-    const QString remote = currentSyncRemote();
-    if (!askYes(QStringLiteral("Force push"),
-                QStringLiteral("Overwrite “%1” on %2 with your branch (--force)?\n"
-                               "Commits on the remote that your branch does not have are lost.")
-                    .arg(branch, remote))) {
-        return;
-    }
     startSync(SyncKind::PushForce);
 }
 
 void MainWindow::onAutoFetchTick() {
-    if (!m_session || !m_session->isOpen() || m_session->info().bare || m_remotes.empty() ||
-        m_syncRunning) {
+    if (!m_session || !m_session->isOpen() || m_syncSession || m_branchWriteSession ||
+        writesPending() || m_preflightRunning || m_remotes.empty() || m_session->paths().bare) {
         return;
     }
     // A remote removed since the setting was written must not make every tick fail.
@@ -8907,7 +8900,7 @@ void MainWindow::onAutoFetchTick() {
         });
     });
     m_silentSync = true;
-    m_syncRunning = true;
+    m_syncSession = m_session;
     updateSyncActions();
     setStatus(QStringLiteral("Auto-fetch…"));
     m_session->requestFetch(remotes, /*prune=*/true);
@@ -10304,7 +10297,7 @@ void MainWindow::refreshStashes() {
     if (m_refModel) {
         m_refModel->setStashes(messages, oids);
     }
-    const bool open = m_session && m_session->isOpen() && !m_session->info().bare;
+    const bool open = m_session && m_session->isOpen() && !m_session->paths().bare;
     if (m_stashAction) {
         m_stashAction->setEnabled(open && !m_session->status().empty());
     }
@@ -10370,7 +10363,7 @@ void MainWindow::createWorktree() {
     if (!m_session || !m_session->isOpen()) {
         return;
     }
-    if (m_session->info().bare) {
+    if (m_session->paths().bare) {
         QMessageBox::information(this, QStringLiteral("New worktree"),
                                  QStringLiteral("A bare repository has no working tree."));
         return;
@@ -10396,14 +10389,15 @@ void MainWindow::createWorktree() {
         return;
     }
 
-    QString error;
-    if (!m_session->addWorktree(path, branch, dialog.createBranch(), dialog.startPoint(),
-                                &error)) {
-        reportFailure(QStringLiteral("Cannot create worktree"), error);
-        return;
-    }
-    refreshPanels();
-    setStatus(QStringLiteral("Created worktree %1 for %2").arg(path, branch));
+    queueWrite(QStringLiteral("Cannot create worktree"),
+        [path, branch, create = dialog.createBranch(), start = dialog.startPoint()](RepoSession& s, QString* error) {
+            return s.addWorktree(path, branch, create, start, error);
+        },
+        [this, message = QStringLiteral("Created worktree %1 for %2").arg(path, branch)](bool ok) {
+            if (ok) {
+                setStatus(message);
+            }
+        });
 }
 
 void MainWindow::removeWorktreeAt(const QModelIndex& index) {
@@ -10432,24 +10426,32 @@ void MainWindow::removeWorktreeAt(const QModelIndex& index) {
         return;
     }
 
-    QString error;
-    if (!m_session->removeWorktree(path, false, &error)) {
-        // git refuses a worktree with modifications. That refusal is the safety
-        // net, not the answer: the reader is asked once, explicitly, before the
-        // changes are thrown away.
-        if (!askYes(QStringLiteral("Worktree has changes"),
-                    QStringLiteral("git refused:\n\n%1\n\nRemove it anyway and discard its "
-                                   "changes?")
-                        .arg(error))) {
-            return;
-        }
-        if (!m_session->removeWorktree(path, true, &error)) {
-            reportFailure(QStringLiteral("Cannot remove worktree"), error);
-            return;
-        }
-    }
-    refreshPanels();
-    setStatus(QStringLiteral("Removed worktree %1").arg(path));
+    auto refusal = std::make_shared<QString>();
+    const auto finished = [this, path] {
+        setStatus(QStringLiteral("Removed worktree %1").arg(path));
+    };
+    runBranchWrite(QStringLiteral("Cannot remove worktree"), QStringLiteral("Removing checkout…"),
+        [path, refusal](RepoSession& session, QString* error) {
+            if (session.removeWorktree(path, false, error)) {
+                return true;
+            }
+            *refusal = *error;
+            return !refusal->isEmpty();
+        },
+        [this, path, refusal, finished] {
+            if (refusal->isEmpty()) {
+                finished();
+                return;
+            }
+            setStatus(QString());
+            if (askYes(QStringLiteral("Worktree has changes"),
+                       QStringLiteral("git refused:\n\n%1\n\nRemove it anyway and discard its changes?")
+                           .arg(*refusal))) {
+                runBranchWrite(QStringLiteral("Cannot remove worktree"), QStringLiteral("Removing checkout…"),
+                    [path](RepoSession& s, QString* error) { return s.removeWorktree(path, true, error); },
+                    finished);
+            }
+        });
 }
 
 void MainWindow::lockWorktreeAt(const QModelIndex& index) {
@@ -10467,13 +10469,15 @@ void MainWindow::lockWorktreeAt(const QModelIndex& index) {
     if (!ok) {
         return;
     }
-    QString error;
-    if (!m_session->lockWorktree(path, reason, &error)) {
-        reportFailure(QStringLiteral("Cannot lock worktree"), error);
-        return;
-    }
-    refreshPanels();
-    setStatus(QStringLiteral("Locked worktree %1").arg(path));
+    queueWrite(QStringLiteral("Cannot lock worktree"),
+        [path, reason](RepoSession& s, QString* error) {
+            return s.lockWorktree(path, reason, error);
+        },
+        [this, message = QStringLiteral("Locked worktree %1").arg(path)](bool ok) {
+            if (ok) {
+                setStatus(message);
+            }
+        });
 }
 
 void MainWindow::unlockWorktreeAt(const QModelIndex& index) {
@@ -10484,26 +10488,30 @@ void MainWindow::unlockWorktreeAt(const QModelIndex& index) {
     if (path.isEmpty()) {
         return;
     }
-    QString error;
-    if (!m_session->unlockWorktree(path, &error)) {
-        reportFailure(QStringLiteral("Cannot unlock worktree"), error);
-        return;
-    }
-    refreshPanels();
-    setStatus(QStringLiteral("Unlocked worktree %1").arg(path));
+    queueWrite(QStringLiteral("Cannot unlock worktree"),
+        [path](RepoSession& s, QString* error) {
+            return s.unlockWorktree(path, error);
+        },
+        [this, message = QStringLiteral("Unlocked worktree %1").arg(path)](bool ok) {
+            if (ok) {
+                setStatus(message);
+            }
+        });
 }
 
 void MainWindow::pruneWorktrees() {
     if (!m_session || !m_session->isOpen()) {
         return;
     }
-    QString error;
-    if (!m_session->pruneWorktrees(&error)) {
-        reportFailure(QStringLiteral("Cannot prune worktrees"), error);
-        return;
-    }
-    refreshPanels();
-    setStatus(QStringLiteral("Pruned stale worktree entries."));
+    queueWrite(QStringLiteral("Cannot prune worktrees"),
+        [](RepoSession& s, QString* error) {
+            return s.pruneWorktrees(error);
+        },
+        [this, message = QStringLiteral("Pruned stale worktree entries.")](bool ok) {
+            if (ok) {
+                setStatus(message);
+            }
+        });
 }
 
 void MainWindow::refreshSubmodules() {
@@ -10545,7 +10553,7 @@ void MainWindow::addSubmodule() {
     if (!m_session || !m_session->isOpen()) {
         return;
     }
-    if (m_session->info().bare) {
+    if (m_session->paths().bare) {
         QMessageBox::information(this, QStringLiteral("Add submodule"),
                                  QStringLiteral("A bare repository has no working tree."));
         return;
@@ -10562,14 +10570,15 @@ void MainWindow::addSubmodule() {
         return;
     }
 
-    QString error;
-    if (!m_session->addSubmodule(url, dialog.path(), dialog.branch(), false, &error)) {
-        reportFailure(QStringLiteral("Cannot add submodule"), error);
-        return;
-    }
-    refreshPanels();
-    setStatus(QStringLiteral("Added submodule %1").arg(dialog.path().isEmpty() ? url
-                                                                            : dialog.path()));
+    queueWrite(QStringLiteral("Cannot add submodule"),
+        [url, path = dialog.path(), branch = dialog.branch()](RepoSession& s, QString* error) {
+            return s.addSubmodule(url, path, branch, false, error);
+        },
+        [this, message = QStringLiteral("Added submodule %1").arg(dialog.path().isEmpty() ? url : dialog.path())](bool ok) {
+            if (ok) {
+                setStatus(message);
+            }
+        });
 }
 
 void MainWindow::initSubmoduleAt(const QModelIndex& index) {
@@ -10580,15 +10589,15 @@ void MainWindow::initSubmoduleAt(const QModelIndex& index) {
     if (path.isEmpty()) {
         return;
     }
-    QString error;
-    // `init` alone only registers the URL; `update --init` is what materialises the
-    // checkout, and `--recursive` reaches a submodule inside a submodule.
-    if (!m_session->updateSubmodules(QStringList{path}, true, false, true, &error)) {
-        reportFailure(QStringLiteral("Cannot initialize submodule"), error);
-        return;
-    }
-    refreshPanels();
-    setStatus(QStringLiteral("Initialized submodule %1").arg(path));
+    queueWrite(QStringLiteral("Cannot initialize submodule"),
+        [path](RepoSession& s, QString* error) {
+            return s.updateSubmodules({path}, true, false, true, error);
+        },
+        [this, message = QStringLiteral("Initialized submodule %1").arg(path)](bool ok) {
+            if (ok) {
+                setStatus(message);
+            }
+        });
 }
 
 void MainWindow::updateSubmoduleAt(const QModelIndex& index, bool remote) {
@@ -10599,17 +10608,15 @@ void MainWindow::updateSubmoduleAt(const QModelIndex& index, bool remote) {
     if (path.isEmpty()) {
         return;
     }
-    QString error;
-    if (!m_session->updateSubmodules(QStringList{path}, true, remote, true, &error)) {
-        reportFailure(remote ? QStringLiteral("Cannot update submodule to remote")
-                             : QStringLiteral("Cannot update submodule"),
-                      error);
-        return;
-    }
-    refreshPanels();
-    setStatus((remote ? QStringLiteral("Updated submodule %1 to its remote")
-                      : QStringLiteral("Updated submodule %1"))
-                  .arg(path));
+    queueWrite(QStringLiteral("Cannot update submodule"),
+        [path, remote](RepoSession& s, QString* error) {
+            return s.updateSubmodules({path}, true, remote, true, error);
+        },
+        [this, message = QStringLiteral("Updated submodule %1").arg(path)](bool ok) {
+            if (ok) {
+                setStatus(message);
+            }
+        });
 }
 
 void MainWindow::syncSubmoduleAt(const QModelIndex& index) {
@@ -10620,13 +10627,15 @@ void MainWindow::syncSubmoduleAt(const QModelIndex& index) {
     if (path.isEmpty()) {
         return;
     }
-    QString error;
-    if (!m_session->syncSubmodules(QStringList{path}, true, &error)) {
-        reportFailure(QStringLiteral("Cannot sync submodule"), error);
-        return;
-    }
-    refreshPanels();
-    setStatus(QStringLiteral("Synced submodule URL for %1").arg(path));
+    queueWrite(QStringLiteral("Cannot sync submodule"),
+        [path](RepoSession& s, QString* error) {
+            return s.syncSubmodules({path}, true, error);
+        },
+        [this, message = QStringLiteral("Synced submodule URL for %1").arg(path)](bool ok) {
+            if (ok) {
+                setStatus(message);
+            }
+        });
 }
 
 void MainWindow::deinitSubmoduleAt(const QModelIndex& index) {
@@ -10643,61 +10652,77 @@ void MainWindow::deinitSubmoduleAt(const QModelIndex& index) {
                     .arg(path))) {
         return;
     }
-    QString error;
-    if (!m_session->deinitSubmodule(path, false, &error)) {
-        // git refuses a submodule with local changes; ask once before discarding them.
-        if (!askYes(QStringLiteral("Submodule has changes"),
-                    QStringLiteral("git refused:\n\n%1\n\nDeinitialize it anyway and discard "
-                                   "its changes?")
-                        .arg(error))) {
-            return;
-        }
-        if (!m_session->deinitSubmodule(path, true, &error)) {
-            reportFailure(QStringLiteral("Cannot deinitialize submodule"), error);
-            return;
-        }
-    }
-    refreshPanels();
-    setStatus(QStringLiteral("Deinitialized submodule %1").arg(path));
+    auto refusal = std::make_shared<QString>();
+    const auto finished = [this, path] {
+        setStatus(QStringLiteral("Deinitialized submodule %1").arg(path));
+    };
+    runBranchWrite(QStringLiteral("Cannot deinitialize submodule"), QStringLiteral("Removing checkout…"),
+        [path, refusal](RepoSession& session, QString* error) {
+            if (session.deinitSubmodule(path, false, error)) {
+                return true;
+            }
+            *refusal = *error;
+            return !refusal->isEmpty();
+        },
+        [this, path, refusal, finished] {
+            if (refusal->isEmpty()) {
+                finished();
+                return;
+            }
+            setStatus(QString());
+            if (askYes(QStringLiteral("Submodule has changes"),
+                       QStringLiteral("git refused:\n\n%1\n\nDeinitialize it anyway and discard its changes?")
+                           .arg(*refusal))) {
+                runBranchWrite(QStringLiteral("Cannot deinitialize submodule"), QStringLiteral("Removing checkout…"),
+                    [path](RepoSession& s, QString* error) { return s.deinitSubmodule(path, true, error); },
+                    finished);
+            }
+        });
 }
 
 void MainWindow::initializeAllSubmodules() {
     if (!m_session || !m_session->isOpen()) {
         return;
     }
-    QString error;
-    if (!m_session->updateSubmodules({}, true, false, true, &error)) {
-        reportFailure(QStringLiteral("Cannot initialize submodules"), error);
-        return;
-    }
-    refreshPanels();
-    setStatus(QStringLiteral("Initialized submodules."));
+    queueWrite(QStringLiteral("Cannot initialize submodules"),
+        [](RepoSession& s, QString* error) {
+            return s.updateSubmodules({}, true, false, true, error);
+        },
+        [this, message = QStringLiteral("Initialized submodules.")](bool ok) {
+            if (ok) {
+                setStatus(message);
+            }
+        });
 }
 
 void MainWindow::updateAllSubmodules() {
     if (!m_session || !m_session->isOpen()) {
         return;
     }
-    QString error;
-    if (!m_session->updateSubmodules({}, true, false, true, &error)) {
-        reportFailure(QStringLiteral("Cannot update submodules"), error);
-        return;
-    }
-    refreshPanels();
-    setStatus(QStringLiteral("Updated submodules."));
+    queueWrite(QStringLiteral("Cannot update submodules"),
+        [](RepoSession& s, QString* error) {
+            return s.updateSubmodules({}, true, false, true, error);
+        },
+        [this, message = QStringLiteral("Updated submodules.")](bool ok) {
+            if (ok) {
+                setStatus(message);
+            }
+        });
 }
 
 void MainWindow::syncAllSubmodules() {
     if (!m_session || !m_session->isOpen()) {
         return;
     }
-    QString error;
-    if (!m_session->syncSubmodules({}, true, &error)) {
-        reportFailure(QStringLiteral("Cannot sync submodules"), error);
-        return;
-    }
-    refreshPanels();
-    setStatus(QStringLiteral("Synced submodule URLs."));
+    queueWrite(QStringLiteral("Cannot sync submodules"),
+        [](RepoSession& s, QString* error) {
+            return s.syncSubmodules({}, true, error);
+        },
+        [this, message = QStringLiteral("Synced submodule URLs.")](bool ok) {
+            if (ok) {
+                setStatus(message);
+            }
+        });
 }
 
 void MainWindow::stashWorkingTree() {
@@ -10810,13 +10835,11 @@ void MainWindow::branchFromStash(const QString& oid, const QString& label) {
     if (!accepted || name.trimmed().isEmpty()) {
         return;
     }
-    QString error;
-    if (!m_session->stashBranch(oid, name.trimmed(), &error)) {
-        reportFailure(QStringLiteral("Cannot create the branch"), error);
-        return;
-    }
-    refreshPanels();
-    setStatus(QStringLiteral("Created %1 from %2.").arg(name.trimmed(), label));
+    runBranchWrite(QStringLiteral("Cannot create the branch"), QStringLiteral("Restoring stash…"),
+        [oid, name](RepoSession& session, QString* error) {
+            return session.stashBranch(oid, name.trimmed(), error);
+        },
+        [this, name, label] { setStatus(QStringLiteral("Created %1 from %2.").arg(name.trimmed(), label)); });
 }
 
 QStringList MainWindow::stashForDiagnostics(const QString& operation, const QString& argument) {
@@ -11713,8 +11736,9 @@ QStringList MainWindow::rerereForDiagnostics(const QString& operation, const QSt
 }
 
 void MainWindow::startSync(SyncKind kind, bool silent) {
-    if (m_syncRunning) {
-        setStatus(QStringLiteral("A network operation is already running."));
+    if (!m_session || !m_session->isOpen() || m_syncSession || m_branchWriteSession ||
+        writesPending() || m_preflightRunning) {
+        setStatus(QStringLiteral("Wait for the current operation to finish."));
         return;
     }
     if (m_remotes.empty()) {
@@ -11724,7 +11748,22 @@ void MainWindow::startSync(SyncKind kind, bool silent) {
     }
 
     const QString remote = currentSyncRemote();
-    const QString branch = QString::fromStdString(m_session->info().headBranch);
+    const auto snapshot = m_session->snapshot();
+    const QString branch = snapshot ? QString::fromStdString(snapshot->info.headBranch) : QString();
+    if (kind == SyncKind::PushForce) {
+        if (!snapshot || branch.isEmpty() || snapshot->info.detached) {
+            setStatus(QStringLiteral("Force push needs a branch to be checked out."));
+            return;
+        }
+        const QPointer<RepoSession> session = m_session;
+        if (!askYes(QStringLiteral("Force push"),
+                    QStringLiteral("Overwrite “%1” on %2 with your branch (--force)?\n"
+                                   "Commits on the remote that your branch does not have are lost.")
+                        .arg(branch, remote)) ||
+            session != m_session || m_syncSession || m_branchWriteSession || writesPending()) {
+            return;
+        }
+    }
     QString label;
     switch (kind) {
     case SyncKind::Fetch: label = QStringLiteral("Fetch"); break;
@@ -11736,13 +11775,15 @@ void MainWindow::startSync(SyncKind kind, bool silent) {
     }
 
     m_silentSync = silent;
-    m_syncRunning = true;
+    m_syncSession = m_session;
     updateSyncActions();
     if (m_commitView) {
         m_commitView->setBusy(true);
     }
     if (kind == SyncKind::FetchAll) {
         setStatus(QStringLiteral("Fetching every remote…"));
+    } else if (kind == SyncKind::Push || kind == SyncKind::PushForce || kind == SyncKind::PushTags) {
+        setStatus(QStringLiteral("%1 to %2…").arg(label, remote));
     } else {
         setStatus(QStringLiteral("%1 from %2…").arg(label, remote));
     }
@@ -11752,11 +11793,11 @@ void MainWindow::startSync(SyncKind kind, bool silent) {
 void MainWindow::onSyncFinished(bool ok, QString summary, QString output) {
     const bool silent = m_silentSync;
     m_silentSync = false;
-    m_syncRunning = false;
+    m_syncSession.clear();
     if (m_commitView) {
         m_commitView->setBusy(false);
     }
-    m_commitModel->reset();
+    // The snapshot refreshes history only when refs moved, preserving the scroll position.
     refreshPanels();
 
     const QString trimmed = output.trimmed();
@@ -11770,9 +11811,8 @@ void MainWindow::onSyncFinished(bool ok, QString summary, QString output) {
             notify(NotificationLog::Warning, QStringLiteral("%1 failed: %2").arg(summary, lastLine));
             return;
         }
-        notify(NotificationLog::Error, QStringLiteral("%1 failed.").arg(summary));
-        QMessageBox::warning(this, QStringLiteral("%1 failed").arg(summary),
-                             trimmed.isEmpty() ? QStringLiteral("git reported no output.") : trimmed);
+        reportFailure(QStringLiteral("%1 failed").arg(summary),
+                      trimmed.isEmpty() ? QStringLiteral("git reported no output.") : trimmed);
         return;
     }
 

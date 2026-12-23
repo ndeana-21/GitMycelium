@@ -366,7 +366,7 @@ void CommitModel::setWorkingTreeChanges(const std::vector<FileChange>& changes) 
     }
     WorktreeWip wip;
     if (m_session) {
-        const RepoInfo info = m_session->info();
+        const RepoPaths info = m_session->paths();
         wip.path = info.workDir.empty() ? info.gitDir : info.workDir;
         wip.name = baseNameOf(wip.path);
     }
@@ -659,16 +659,15 @@ void CommitModel::refreshRefs() {
         applyGraphNodeTypes();
         return;
     }
-    installRefs(m_session->refsByCommit(m_historyFilter), true);
+    installRefs(m_session->refsByCommit(m_historyFilter), m_session->info(), true);
 }
 
 void CommitModel::installRefs(std::unordered_map<std::string, std::vector<RefInfo>> refs,
-                              bool relayout) {
+                              const RepoInfo& info, bool relayout) {
     m_refColors.clear();
     m_colorUse.assign(static_cast<std::size_t>(theme::branchColorCount()), 0);
     m_refsByCommit = std::move(refs);
 
-    const RepoInfo info = m_session->info();
     m_headBranch = QString::fromStdString(info.headBranch);
     m_trunkBranch = QString::fromStdString(info.trunkBranch);
     m_shownDirty = true;
@@ -1216,7 +1215,7 @@ void CommitModel::onPage(CommitPage page) {
     if (page.commits.isEmpty()) {
         m_hasMore = false;
         if (page.hasRefs) {
-            installRefs(page.refs, true);
+            installRefs(page.refs, page.info, true);
         }
         return;
     }
@@ -1236,7 +1235,7 @@ void CommitModel::onPage(CommitPage page) {
     if (page.hasRefs) {
         // The first page after a reset: the labels arrive with it, and the working-tree
         // rows already above it take their colours from them, so all is laid out.
-        installRefs(page.refs, false);
+        installRefs(page.refs, page.info, false);
         m_graph.setCommits(m_rows);
     } else {
         if (separators) {
@@ -1320,7 +1319,7 @@ void CommitModel::replaceRows(const CommitPage& page) {
     auto block = withSeparators(page.commits, nullptr, &separators);
     beginResetModel();
     if (page.hasRefs) {
-        installRefs(page.refs, false);
+        installRefs(page.refs, page.info, false);
     }
     m_rows.resize(m_wipCount);
     for (CommitInfo& row : block) {
@@ -1378,12 +1377,7 @@ void CommitModel::reset() {
     // The branch stays remembered and `onPage` rebuilds it.
     m_highlightSet.clear();
     m_highlightActive = false;
-    if (m_session && m_session->isOpen()) {
-        // The labels come with the first page, read on the worker that walks it.
-        const RepoInfo info = m_session->info();
-        m_headBranch = QString::fromStdString(info.headBranch);
-        m_trunkBranch = QString::fromStdString(info.trunkBranch);
-    } else {
+    if (!m_session || !m_session->isOpen()) {
         refreshRefs();
     }
     endResetModel();

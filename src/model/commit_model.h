@@ -234,7 +234,8 @@ private:
     void replaceRows(const CommitPage& page);
     /// Takes labels read for the current filter: colours, lane priority, node types.
     /// Lays out only when `relayout` is set; a caller about to lay out passes false.
-    void installRefs(std::unordered_map<std::string, std::vector<RefInfo>> refs, bool relayout);
+    void installRefs(std::unordered_map<std::string, std::vector<RefInfo>> refs,
+                     const RepoInfo& info, bool relayout);
     bool rebuildTipColors(bool relayout = true);
     bool rebuildTipPriority(bool relayout = true);
     bool isTrunk(const RefInfo& ref) const;
