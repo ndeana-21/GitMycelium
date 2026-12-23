@@ -130,6 +130,7 @@ void CommitGraphView::setAnimationsEnabled(bool on) {
 
 void CommitGraphView::clearAnimation() {
     m_animation.clear();
+    m_animationEnd = 0;
     m_ghosts.clear();
     m_capturePending = false;
     if (m_animTimer) {
@@ -209,11 +210,12 @@ std::vector<GraphRowKey> CommitGraphView::animationRows() const {
     if (!model) {
         return out;
     }
-    const int rows = model->rowCount();
-    out.reserve(static_cast<std::size_t>(rows));
-    for (int row = 0; row < rows; ++row) {
-        const GraphNode* node = model->graphNodeAt(row);
-        out.push_back({commitIdAtRow(row).toStdString(), row, node ? node->lane : 0});
+    const int rows = std::min(m_animationEnd, model->rowCount());
+    for (int row = m_animationFirst; row < rows; ++row) {
+        if (!model->isTimelineRow(row)) {
+            const GraphNode* node = model->graphNodeAt(row);
+            out.push_back({model->commitAt(row)->id, row, node ? node->lane : 0});
+        }
     }
     return out;
 }
@@ -224,8 +226,8 @@ std::set<std::string> CommitGraphView::animationLabels() const {
     if (!model) {
         return out;
     }
-    const int rows = model->rowCount();
-    for (int row = 0; row < rows; ++row) {
+    const int rows = std::min(m_animationEnd, model->rowCount());
+    for (int row = m_animationFirst; row < rows; ++row) {
         for (const RefInfo& ref : model->refsAt(row)) {
             out.insert(ref.shortName);
         }
@@ -244,11 +246,29 @@ void CommitGraphView::captureGhosts() {
     if (!model) {
         return;
     }
+    // Compare the same window on both sides of a change, including rows moving into view.
     const QRect viewportRect = viewport()->rect();
-    const int rows = model->rowCount();
-    for (int row = 0; row < rows; ++row) {
+    const int first = std::max(0, indexAt(viewportRect.topLeft()).row());
+    const int screen = viewportRect.height() / std::max(1, theme::rowHeight()) + 2;
+    const int start = std::max(0, first - screen);
+    const int end = first + 2 * screen;
+    const bool moved = start != m_animationFirst || end != m_animationEnd;
+    m_animationFirst = start;
+    m_animationEnd = end;
+    if (model->rowCount() == 0) {
+        m_animation.clear();
+        return;
+    }
+    // Ref metadata can arrive before the rows. Keep the previous labels in this window.
+    if (moved) {
+        m_animation.baseline(animationRows(), animationLabels(), animationHead().toStdString());
+    }
+    for (int row = first; row < model->rowCount(); ++row) {
         const QModelIndex index = model->index(row, CommitModel::Graph);
         const QRect rect = visualRect(index);
+        if (rect.top() > viewportRect.bottom()) {
+            break;
+        }
         if (!rect.intersects(viewportRect)) {
             continue;
         }
@@ -352,17 +372,11 @@ void CommitGraphView::onRowsInserted(const QModelIndex& parent, int first, int l
     Q_UNUSED(parent);
     Q_UNUSED(first);
     Q_UNUSED(last);
-    if (!m_animationsEnabled) {
-        m_animation.baseline(animationRows(), animationLabels(), animationHead().toStdString());
-        return;
-    }
-    if (m_capturePending) {
+    if (m_animationsEnabled && m_capturePending) {
         observeAnimation();
-        return;
+    } else {
+        m_animationEnd = 0;
     }
-    // Either the first page after an open (the starting point, not a change) or a page
-    // paged in on scroll. Neither should animate.
-    m_animation.baseline(animationRows(), animationLabels(), animationHead().toStdString());
 }
 
 void CommitGraphView::onRowsAboutToBeRemoved(const QModelIndex& parent, int first, int last) {
@@ -379,11 +393,7 @@ void CommitGraphView::onRowsRemoved(const QModelIndex& parent, int first, int la
     Q_UNUSED(parent);
     Q_UNUSED(first);
     Q_UNUSED(last);
-    if (!m_animationsEnabled) {
-        m_animation.baseline(animationRows(), animationLabels(), animationHead().toStdString());
-        return;
-    }
-    if (m_capturePending) {
+    if (m_animationsEnabled && m_capturePending) {
         observeAnimation();
     }
 }
@@ -403,7 +413,8 @@ bool CommitGraphView::animationIsMorphing(const QString& oid) const {
     if (!m_animationsEnabled || m_animation.empty()) {
         return false;
     }
-    return m_animation.find(oid.toStdString(), GraphMotion::Move) != nullptr;
+    const auto id = oid.toStdString();
+    return m_ghosts.contains(id) && m_animation.find(id, GraphMotion::Move);
 }
 
 double CommitGraphView::animationLabelAlpha(const QString& name) const {

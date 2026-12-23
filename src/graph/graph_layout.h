@@ -1,6 +1,9 @@
 #pragma once
 
-#include "core/types.h"
+#include "core/selection_plan.h"
+
+#include <initializer_list>
+#include <span>
 
 #include <cstddef>
 #include <memory>
@@ -173,11 +176,17 @@ const char* graphNodeTypeName(GraphNodeType type);
 class GraphLayout {
 public:
     void reset();
-    void setCommits(std::vector<CommitInfo> commits);
+    void setCommits(std::span<const CommitInfo> commits);
+    void setCommits(std::initializer_list<CommitInfo> commits) {
+        setCommits(std::span<const CommitInfo>(commits));
+    }
     int rowOf(const Oid& id) const;
     /// Shares the loaded commits but starts with fresh lane state for a worker.
     GraphLayout forRelayout() const;
-    void append(std::vector<CommitInfo> commits);
+    void append(std::span<const CommitInfo> commits);
+    void append(std::initializer_list<CommitInfo> commits) {
+        append(std::span<const CommitInfo>(commits));
+    }
 
     /// Colour index to use for the branch tip at a given commit. Without this
     /// the graph would invent a colour per lane, and a branch's line would not
@@ -202,9 +211,11 @@ public:
     int laneCount() const { return m_laneCount; }
 
 private:
+    using Commits = std::vector<LineageRow>;
+    void addPage(std::span<const CommitInfo> commits);
     void rebuild();
     /// Continues from the live lanes of the previous page.
-    void processRows(const std::vector<CommitInfo>& page);
+    void processRows(const Commits& page);
     /// Builds the natural-lane -> display-lane order from lane importance and
     /// applies it. When it leaves every lane that already existed where it was,
     /// only rows from `firstNewRow` are remapped; a change remaps every row.
@@ -212,7 +223,6 @@ private:
     int freeColor(const std::vector<int>& laneColors) const;
     LaneSet liveLanes() const;
 
-    using Commits = std::vector<CommitInfo>;
     // A worker can read the existing pages while the view appends a new one.
     std::vector<std::shared_ptr<const Commits>> m_pages;
     std::vector<GraphNode> m_nodes;

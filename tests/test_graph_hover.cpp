@@ -222,16 +222,18 @@ void GraphHoverTest::clearingTheHighlightUndimsEverything() {
 }
 
 void GraphHoverTest::theAncestorWalkIsBounded() {
-    const std::vector<LineageRow> rows = {
-        {QStringLiteral("c").toStdString(), {QStringLiteral("b").toStdString()}},
-        {QStringLiteral("b").toStdString(), {QStringLiteral("a").toStdString()}},
-        {QStringLiteral("a").toStdString(), {}},
+    const std::unordered_map<Oid, std::vector<Oid>> rows = {
+        {"c", {"b", "a"}}, {"b", {"a"}}, {"a", {"unloaded"}},
     };
-    QCOMPARE(ancestorSet(rows, QStringLiteral("c").toStdString(), 100).size(), std::size_t(3));
-    // Over the cap there is no useful highlight, so the walk says so instead of
-    // returning an arbitrary slice.
-    QVERIFY(ancestorSet(rows, QStringLiteral("c").toStdString(), 2).empty());
-    QVERIFY(ancestorSet(rows, QStringLiteral("nope").toStdString(), 100).empty());
+    const auto parentsOf = [&](const Oid& id) {
+        const auto it = rows.find(id);
+        return it == rows.end() ? nullptr : &it->second;
+    };
+    const auto loaded = ancestorSet("c", 3, parentsOf);
+    QCOMPARE(loaded.size(), std::size_t(3));
+    QVERIFY(!loaded.contains("unloaded"));
+    QVERIFY(ancestorSet("c", 2, parentsOf).empty());
+    QVERIFY(ancestorSet("nope", 100, parentsOf).empty());
 }
 
 void GraphHoverTest::theWindowReportsAndActsOnTheGhost() {

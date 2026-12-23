@@ -7,51 +7,30 @@
 
 namespace gk {
 
-std::vector<Oid> ancestorSet(const std::vector<LineageRow>& rows, const Oid& tip,
-                             std::size_t cap) {
-    std::vector<Oid> out;
-    if (tip.empty()) {
-        return out;
-    }
-
-    std::unordered_map<Oid, std::size_t> rowOf;
-    rowOf.reserve(rows.size() * 2);
-    for (std::size_t row = 0; row < rows.size(); ++row) {
-        rowOf.emplace(rows[row].id, row);
-    }
-    if (rowOf.find(tip) == rowOf.end()) {
-        // The tip is not loaded, so nothing loaded can be called a commit of it.
-        return out;
-    }
-
+std::unordered_set<Oid> ancestorSet(
+    const Oid& tip, std::size_t cap,
+    const std::function<const std::vector<Oid>*(const Oid&)>& parentsOf) {
     std::unordered_set<Oid> seen;
-    std::vector<Oid> pending{tip};
+    std::vector<const Oid*> pending{&tip};
     while (!pending.empty()) {
-        const Oid id = std::move(pending.back());
+        const Oid& id = *pending.back();
         pending.pop_back();
-        if (!seen.insert(id).second) {
+        if (seen.contains(id)) {
             continue;
         }
-        if (out.size() >= cap) {
-            // Too much history behind this branch to dim the rest usefully. Saying
-            // "no highlight" is honest; dimming all but an arbitrary slice is not.
-            out.clear();
-            return out;
-        }
-        out.push_back(id);
-        const auto row = rowOf.find(id);
-        if (row == rowOf.end()) {
-            // Older than the loaded range: the walk stops at the page edge rather
-            // than pretending a row it never saw is not an ancestor.
+        const auto* parents = parentsOf(id);
+        if (!parents) {
             continue;
         }
-        for (const Oid& parent : rows[row->second].parents) {
-            if (seen.find(parent) == seen.end()) {
-                pending.push_back(parent);
-            }
+        if (seen.size() >= cap) {
+            return {};
+        }
+        seen.insert(id);
+        for (const Oid& parent : *parents) {
+            pending.push_back(&parent);
         }
     }
-    return out;
+    return seen;
 }
 
 std::vector<Oid> firstParentLineage(const std::vector<LineageRow>& rows, const Oid& tip) {

@@ -239,6 +239,7 @@ private:
     bool rebuildTipPriority(bool relayout = true);
     bool isTrunk(const RefInfo& ref) const;
     void ensureShownRefs() const;
+    Oid shownTip(const QString& name) const;
     void rebuildHighlight();
     /// Relabels the graph nodes the commit list cannot classify on its own: the
     /// working-tree rows, date separators and the tip of `refs/stash`.

@@ -155,12 +155,6 @@ GraphNodeType wipNodeType(const WorktreeWip& wip) {
     return GraphNodeType::WorkDir;
 }
 
-/// QVector is QList in Qt 6 and no longer offers toStdVector(), so the graph's
-/// std::vector is built by hand.
-std::vector<CommitInfo> asVector(const QVector<CommitInfo>& rows) {
-    return std::vector<CommitInfo>(rows.begin(), rows.end());
-}
-
 QString initialsOf(const std::string& name) {
     QString out;
     bool atWordStart = true;
@@ -318,7 +312,7 @@ void CommitModel::setWorktreeWip(const std::vector<WorktreeWip>& list) {
             rebuildTipColors(false);
             rebuildTipPriority(false);
             m_graph.setNodeTypeHints(nodeTypeHints());
-            m_graph.setCommits(asVector(m_rows));
+            m_graph.setCommits(m_rows);
             m_pathDirty = true;
             m_shownDirty = true;
             emit graphChanged();
@@ -358,7 +352,7 @@ void CommitModel::setWorktreeWip(const std::vector<WorktreeWip>& list) {
     rebuildTipColors(false);
     rebuildTipPriority(false);
     m_graph.setNodeTypeHints(nodeTypeHints());
-    m_graph.setCommits(asVector(m_rows));
+    m_graph.setCommits(m_rows);
     m_pathDirty = true;
     m_shownDirty = true;
     emit graphChanged();
@@ -397,7 +391,6 @@ void CommitModel::setPathAnchor(const QString& commitId) {
     }
     m_pathAnchor = commitId;
     m_pathDirty = true;
-    m_shownDirty = true;
     emit highlightChanged();
 }
 
@@ -446,17 +439,30 @@ int CommitModel::rowForCommit(const QString& commitId) const {
 }
 
 Oid CommitModel::headTipId() const {
-    if (m_headBranch.isEmpty()) {
+    return shownTip(m_headBranch);
+}
+
+Oid CommitModel::shownTip(const QString& name) const {
+    if (name.isEmpty()) {
         return {};
     }
-    for (int row = 0; row < m_rows.size(); ++row) {
-        for (const RefInfo& ref : refsAt(row)) {
-            if (QString::fromStdString(ref.shortName) == m_headBranch) {
-                return m_rows.at(row).id;
+    const auto wanted = name.toStdString();
+    const bool ready = m_graph.size() == static_cast<std::size_t>(m_rows.size());
+    if (ready) {
+        ensureShownRefs();
+    }
+    int first = -1;
+    for (const auto& [id, refs] : ready ? m_shownRefs : m_refsByCommit) {
+        for (const auto& ref : refs) {
+            if (ref.shortName == wanted) {
+                const int row = rowForCommit(QString::fromStdString(id));
+                if (row >= 0 && (first < 0 || row < first)) {
+                    first = row;
+                }
             }
         }
     }
-    return {};
+    return first < 0 ? Oid{} : m_rows.at(first).id;
 }
 
 std::vector<LineageRow> CommitModel::lineageRows() const {
@@ -480,9 +486,13 @@ const std::vector<RefInfo>& CommitModel::refsAt(int row) const {
     if (!ci) {
         return kNoRefs;
     }
-    ensureShownRefs();
-    const auto it = m_shownRefs.find(ci->id);
-    return it == m_shownRefs.end() ? kNoRefs : it->second;
+    const bool ready = m_graph.size() == static_cast<std::size_t>(m_rows.size());
+    if (ready) {
+        ensureShownRefs();
+    }
+    const auto& refs = ready ? m_shownRefs : m_refsByCommit;
+    const auto it = refs.find(ci->id);
+    return it == refs.end() ? kNoRefs : it->second;
 }
 
 void CommitModel::setShowMergedRemotes(bool show) {
@@ -501,10 +511,6 @@ void CommitModel::ensureShownRefs() const {
         return;
     }
     m_shownRefs = m_refsByCommit;
-    // A view can request a label during a row change, before the graph catches up.
-    if (m_graph.size() != static_cast<std::size_t>(m_rows.size())) {
-        return;
-    }
     m_shownDirty = false;
     if (m_showMergedRemotes || m_trunkBranch.isEmpty()) {
         return;
@@ -917,28 +923,14 @@ void CommitModel::rebuildHighlight() {
     m_highlightSet.clear();
     m_highlightActive = false;
 
-    if (!m_highlightBranch.isEmpty()) {
-        // The tip is the commit that wears this branch's label. Read from the refs,
-        // not from a stored id: a fetch or a rebase moves the tip under us.
-        Oid tip;
-        for (int row = 0; row < m_rows.size() && tip.empty(); ++row) {
-            for (const RefInfo& ref : refsAt(row)) {
-                if (QString::fromStdString(ref.shortName) == m_highlightBranch) {
-                    tip = m_rows.at(row).id;
-                    break;
-                }
-            }
-        }
-        if (!tip.empty()) {
-            // Bounded: past the cap there is no useful highlight, and the caller is
-            // told so rather than shown an arbitrary slice of the branch.
-            constexpr std::size_t kHighlightCap = 20000;
-            const std::vector<Oid> ids = ancestorSet(lineageRows(), tip, kHighlightCap);
-            if (!ids.empty()) {
-                m_highlightSet.insert(ids.begin(), ids.end());
-                m_highlightActive = true;
-            }
-        }
+    const Oid tip = shownTip(m_highlightBranch);
+    if (!tip.empty()) {
+        constexpr std::size_t kHighlightCap = 20000;
+        m_highlightSet = ancestorSet(tip, kHighlightCap, [this](const Oid& id) {
+            const auto* commit = commitAt(m_graph.rowOf(id));
+            return commit ? &commit->parents : nullptr;
+        });
+        m_highlightActive = !m_highlightSet.empty();
     }
 
     emit highlightChanged();
@@ -1235,8 +1227,8 @@ void CommitModel::onPage(CommitPage page) {
     const int first = m_rows.size();
     const int last = first + static_cast<int>(block.size()) - 1;
     beginInsertRows(QModelIndex(), first, last);
-    for (const CommitInfo& row : block) {
-        m_rows.push_back(row);
+    for (CommitInfo& row : block) {
+        m_rows.push_back(std::move(row));
     }
     m_timelineCount += separators;
     // The separators are in `m_rows` now, so the hints name them before the walk
@@ -1245,12 +1237,12 @@ void CommitModel::onPage(CommitPage page) {
         // The first page after a reset: the labels arrive with it, and the working-tree
         // rows already above it take their colours from them, so all is laid out.
         installRefs(page.refs, false);
-        m_graph.setCommits(asVector(m_rows));
+        m_graph.setCommits(m_rows);
     } else {
         if (separators) {
             m_graph.setNodeTypeHints(nodeTypeHints());
         }
-        m_graph.append(std::move(block));
+        m_graph.append(std::span(m_rows.constData() + first, block.size()));
     }
     m_pathDirty = true;
     m_shownDirty = true;
@@ -1325,21 +1317,21 @@ std::vector<CommitInfo> CommitModel::withSeparators(const QVector<CommitInfo>& c
 
 void CommitModel::replaceRows(const CommitPage& page) {
     int separators = 0;
-    const std::vector<CommitInfo> block = withSeparators(page.commits, nullptr, &separators);
+    auto block = withSeparators(page.commits, nullptr, &separators);
     beginResetModel();
     if (page.hasRefs) {
         installRefs(page.refs, false);
     }
     m_rows.resize(m_wipCount);
-    for (const CommitInfo& row : block) {
-        m_rows.push_back(row);
+    for (CommitInfo& row : block) {
+        m_rows.push_back(std::move(row));
     }
     m_timelineCount = separators;
     m_hasMore = page.hasMore;
     rebuildTipColors(false);
     rebuildTipPriority(false);
     m_graph.setNodeTypeHints(nodeTypeHints());
-    m_graph.setCommits(asVector(m_rows));
+    m_graph.setCommits(m_rows);
     m_pathDirty = true;
     m_shownDirty = true;
     applyGraphNodeTypes();

@@ -259,6 +259,8 @@ private:
     /// True once a change has been captured and is waiting for the model to settle:
     /// a reset empties the model and the first page arrives a moment later.
     bool m_capturePending = false;
+    int m_animationFirst = 0;
+    int m_animationEnd = 0;
     std::unordered_map<std::string, Ghost> m_ghosts;
     QTimer* m_animTimer = nullptr;
     QStringList m_lastAnimationTrace;

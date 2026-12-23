@@ -82,6 +82,7 @@ private slots:
     void aCommitRefreshesTheGraphInPlace();
     void theLatestFocusWinsWhileAPageIsLoading();
     void aDragAtTheEdgeScrollsTheGraph();
+    void animationFollowsTheViewportAfterPaging();
     void aGearAtTheEndOfTheHeadingsPicksTheColumns();
 
 private:
@@ -168,6 +169,36 @@ void GraphPagingTest::theLatestFocusWinsWhileAPageIsLoading() {
     QTRY_COMPARE(firstIsLeft(), !before);
     QVERIFY(model.graphNodeAt(1499));
     QCOMPARE(model.rowForCommit(QString::fromStdString(model.commitAt(1499)->id)), 1499);
+}
+
+void GraphPagingTest::animationFollowsTheViewportAfterPaging() {
+    RepoSession session;
+    QVERIFY(session.open(m_dir->path()));
+    CommitModel model(&session);
+    CommitGraphView view;
+    view.resize(900, 500);
+    view.setModel(&model);
+    view.setAnimationsEnabled(true);
+    view.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&view));
+    model.reset();
+    QTRY_COMPARE(model.realRowCount(), 500);
+    QVERIFY(runGit({"branch", "new-tip"}, m_dir->path().toStdString()).exitCode == 0);
+    model.refreshRefs();
+    model.refresh(500);
+    QTRY_VERIFY(!model.isLoading());
+    QVERIFY(view.lastAnimationTrace().join('\n').contains("label-in label:new-tip "));
+    const auto beforePaging = view.lastAnimationTrace();
+    model.fetchMore({});
+    QTRY_COMPARE(model.realRowCount(), 1000);
+    QCOMPARE(view.lastAnimationTrace(), beforePaging);
+    view.scrollTo(model.index(750, 0), QAbstractItemView::PositionAtCenter);
+    const auto visible = QString::fromStdString(model.commitAt(750)->id).left(10);
+    model.setWorkingTreeChanges({FileChange{}});
+    const auto trace = view.lastAnimationTrace();
+    QVERIFY(trace.join('\n').contains("move " + visible));
+    QVERIFY(trace.size() < 200);
+    QVERIFY(trace.filter("pulse ").isEmpty());
 }
 
 void GraphPagingTest::aDragAtTheEdgeScrollsTheGraph() {

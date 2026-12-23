@@ -2,7 +2,9 @@
 
 #include "core/types.h"
 
+#include <functional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace gk {
@@ -63,7 +65,7 @@ SelectionPlan planSelection(const std::vector<Oid>& selection, const std::vector
 /// is on this branch and guessing would be worse than saying so.
 std::vector<Oid> firstParentLineage(const std::vector<LineageRow>& rows, const Oid& tip);
 
-/// Every commit reachable from `tip` through its parents, restricted to `rows`.
+/// Every commit reachable from `tip` through its parents, restricted to loaded rows.
 ///
 /// This is "the commits of a branch" for the hover highlight when the pointer is
 /// over that branch: its tip and all of its loaded ancestry. A commit merged in
@@ -71,7 +73,8 @@ std::vector<Oid> firstParentLineage(const std::vector<LineageRow>& rows, const O
 /// history. Returns empty when the reachable set would exceed `cap` — a highlight
 /// covering an arbitrary part of a branch is worse than none, so the caller is
 /// told to show nothing rather than shown a guess.
-std::vector<Oid> ancestorSet(const std::vector<LineageRow>& rows, const Oid& tip,
-                             std::size_t cap);
+std::unordered_set<Oid> ancestorSet(
+    const Oid& tip, std::size_t cap,
+    const std::function<const std::vector<Oid>*(const Oid&)>& parentsOf);
 
 } // namespace gk

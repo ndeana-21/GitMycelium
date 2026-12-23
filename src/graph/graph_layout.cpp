@@ -148,19 +148,28 @@ GraphLayout GraphLayout::forRelayout() const {
     return layout;
 }
 
-void GraphLayout::setCommits(std::vector<CommitInfo> commits) {
+void GraphLayout::addPage(std::span<const CommitInfo> commits) {
+    auto page = std::make_shared<Commits>();
+    page->reserve(commits.size());
+    for (const auto& commit : commits) {
+        page->push_back({commit.id, commit.parents});
+    }
+    m_pages.push_back(std::move(page));
+}
+
+void GraphLayout::setCommits(std::span<const CommitInfo> commits) {
     m_pages.clear();
     if (!commits.empty()) {
-        m_pages.push_back(std::make_shared<const Commits>(std::move(commits)));
+        addPage(commits);
     }
     rebuild();
 }
 
-void GraphLayout::append(std::vector<CommitInfo> commits) {
+void GraphLayout::append(std::span<const CommitInfo> commits) {
     if (commits.empty()) {
         return;
     }
-    m_pages.push_back(std::make_shared<const Commits>(std::move(commits)));
+    addPage(commits);
     if (m_nodes.empty()) {
         rebuild();
         return;
@@ -262,7 +271,7 @@ void GraphLayout::rebuild() {
     updateLaneOrder(0);
 }
 
-void GraphLayout::processRows(const std::vector<CommitInfo>& page) {
+void GraphLayout::processRows(const Commits& page) {
     constexpr int kUnprioritised = 1000;
 
     const auto addAwaited = [this](int lane, const std::string& oid) {
@@ -324,7 +333,7 @@ void GraphLayout::processRows(const std::vector<CommitInfo>& page) {
         return static_cast<int>(m_expected.size()) - 1;
     };
 
-    for (const CommitInfo& commit : page) {
+    for (const LineageRow& commit : page) {
         const std::size_t i = m_nodes.size();
 
         // A timeline row is a separator, not a commit: it takes no lane and ends
