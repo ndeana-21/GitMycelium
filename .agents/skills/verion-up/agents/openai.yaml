@@ -1,0 +1,3 @@
+interface:
+  display_name: "GitMycelium · verion-up"
+  short_description: "Поднять major, minor или fix и отправить релиз"
