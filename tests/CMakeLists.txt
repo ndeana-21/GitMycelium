@@ -55,7 +55,7 @@ add_executable(test_word_diff test_word_diff.cpp)
 target_link_libraries(test_word_diff PRIVATE gmc_model Qt6::Gui Qt6::Test)
 add_test(NAME word_diff COMMAND test_word_diff)
 
-add_executable(test_diff_view test_diff_view.cpp)
+add_executable(test_diff_view test_diff_view.cpp ${CMAKE_SOURCE_DIR}/src/theme/icons.qrc)
 target_link_libraries(test_diff_view PRIVATE gmc_ui gmc_model gmc_theme Qt6::Widgets Qt6::Test)
 add_test(NAME diff_view COMMAND test_diff_view)
 

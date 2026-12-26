@@ -46,5 +46,11 @@
         <file alias="arrow-down-a-z.svg">icons/arrow-down-a-z.svg</file>
         <file alias="arrow-up-a-z.svg">icons/arrow-up-a-z.svg</file>
         <file alias="trash-2.svg">icons/trash-2.svg</file>
+        <file alias="file.svg">file_types/file.svg</file>
+        <file alias="text.svg">file_types/text.svg</file>
+        <file alias="image.svg">file_types/image.svg</file>
+        <file alias="markdown.svg">file_types/markdown.svg</file>
+        <file alias="braces.svg">file_types/braces.svg</file>
+        <file alias="database.svg">file_types/database.svg</file>
     </qresource>
 </RCC>

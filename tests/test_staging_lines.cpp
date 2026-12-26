@@ -51,16 +51,6 @@ QByteArray readFile(const QString& dir, const QString& name) {
     return file.readAll();
 }
 
-RepoSession::HunkAnchor anchorOf(const FileDiff& diff, int hunkIndex) {
-    RepoSession::HunkAnchor anchor;
-    const DiffHunk& hunk = diff.hunks.at(static_cast<std::size_t>(hunkIndex));
-    anchor.oldStart = hunk.oldStart;
-    anchor.oldLines = hunk.oldLines;
-    anchor.newStart = hunk.newStart;
-    anchor.newLines = hunk.newLines;
-    return anchor;
-}
-
 } // namespace
 
 class StagingLinesTest : public QObject {
@@ -81,6 +71,7 @@ private slots:
     void theGitBinaryAppliesTheSamePatchToTheSameIndex();
     void unstagingAHunkPutsItBackIntoTheWorkingTree();
     void discardingAHunkRestoresTheWorkingTree();
+    void staleButtonsCannotDiscardANewerEdit();
     void theWindowDiscardsAHunkThroughItsOwnPath();
     void stagingLinesOfANewFile();
     void aFileWithoutTrailingNewlineKeepsIt();
@@ -121,7 +112,7 @@ void StagingLinesTest::stagingAWholeHunkLeavesTheOtherUnstaged() {
     QCOMPARE(diff.hunks.size(), std::size_t(2));
 
     QString error;
-    QVERIFY2(session.applyHunkSelection("file.txt", 0, {}, RepoSession::HunkApply::Stage, anchorOf(diff, 0), &error),
+    QVERIFY2(session.applyHunkSelection("file.txt", 0, {}, RepoSession::HunkApply::Stage, diff.hunks.at(0), &error),
              qPrintable(error));
 
     const QString staged = gitOut(m_path, {"show", ":file.txt"});
@@ -152,7 +143,7 @@ void StagingLinesTest::stagingOneAddedLine() {
     QVERIFY(addedIndex >= 0);
 
     QString error;
-    QVERIFY2(session.applyHunkSelection("file.txt", 0, {addedIndex}, RepoSession::HunkApply::Stage, anchorOf(diff, 0),
+    QVERIFY2(session.applyHunkSelection("file.txt", 0, {addedIndex}, RepoSession::HunkApply::Stage, diff.hunks.at(0),
                                         &error),
              qPrintable(error));
     const QString staged = gitOut(m_path, {"show", ":file.txt"});
@@ -180,7 +171,7 @@ void StagingLinesTest::stagingOneRemovedLine() {
     QVERIFY(removedIndex >= 0);
 
     QString error;
-    QVERIFY2(session.applyHunkSelection("file.txt", 0, {removedIndex}, RepoSession::HunkApply::Stage, anchorOf(diff, 0),
+    QVERIFY2(session.applyHunkSelection("file.txt", 0, {removedIndex}, RepoSession::HunkApply::Stage, diff.hunks.at(0),
                                         &error),
              qPrintable(error));
     QVERIFY(!gitOut(m_path, {"show", ":file.txt"}).contains("line4"));
@@ -215,7 +206,7 @@ void StagingLinesTest::stagingASelectionSplitsAHunk() {
     QVERIFY(!wanted.isEmpty());
 
     QString error;
-    QVERIFY2(session.applyHunkSelection("file.txt", 0, wanted, RepoSession::HunkApply::Stage, anchorOf(diff, 0), &error),
+    QVERIFY2(session.applyHunkSelection("file.txt", 0, wanted, RepoSession::HunkApply::Stage, diff.hunks.at(0), &error),
              qPrintable(error));
 
     const QString staged = gitOut(m_path, {"show", ":file.txt"});
@@ -239,7 +230,7 @@ void StagingLinesTest::theGitBinaryAppliesTheSamePatchToTheSameIndex() {
     const std::string patch = renderPatch(diff, {StageSelection{0, {}}}, false);
 
     QString error;
-    QVERIFY2(session.applyHunkSelection("file.txt", 0, {}, RepoSession::HunkApply::Stage, anchorOf(diff, 0), &error),
+    QVERIFY2(session.applyHunkSelection("file.txt", 0, {}, RepoSession::HunkApply::Stage, diff.hunks.at(0), &error),
              qPrintable(error));
     const QString stagedByUs = gitOut(m_path, {"show", ":file.txt"});
 
@@ -268,7 +259,7 @@ void StagingLinesTest::unstagingAHunkPutsItBackIntoTheWorkingTree() {
     QCOMPARE(staged.hunks.size(), std::size_t(2));
 
     QVERIFY2(session.applyHunkSelection("file.txt", 0, {}, RepoSession::HunkApply::Unstage,
-                                        anchorOf(staged, 0), &error),
+                                        staged.hunks.at(0), &error),
              qPrintable(error));
 
     QVERIFY(gitOut(m_path, {"show", ":file.txt"}).contains("line18-changed"));
@@ -290,7 +281,7 @@ void StagingLinesTest::discardingAHunkRestoresTheWorkingTree() {
 
     QString error;
     QVERIFY2(session.applyHunkSelection("file.txt", 0, {}, RepoSession::HunkApply::Discard,
-                                        anchorOf(diff, 0), &error),
+                                        diff.hunks.at(0), &error),
              qPrintable(error));
 
     // The first hunk is gone from the working tree; the second is untouched, and the
@@ -302,6 +293,20 @@ void StagingLinesTest::discardingAHunkRestoresTheWorkingTree() {
     QVERIFY(gitOut(m_path, {"diff"}).contains("line18-changed"));
     QVERIFY(!gitOut(m_path, {"diff"}).contains("line2-changed"));
     QVERIFY(gitOut(m_path, {"diff", "--cached"}).isEmpty());
+}
+
+void StagingLinesTest::staleButtonsCannotDiscardANewerEdit() {
+    QVERIFY(writeFile(m_path, "file.txt", "first edit\n"));
+    MainWindow window;
+    window.setHeadless(true);
+    QVERIFY(window.openRepository(m_path));
+    auto* diff = window.findChild<DiffView*>();
+    QVERIFY(diff && diff->document().offerDiscard);
+    QCOMPARE(diff->changeCount(), 1);
+    QVERIFY(writeFile(m_path, "file.txt", "other edit\n"));
+    diff->requestHunkDiscard(0);
+    QCOMPARE(readFile(m_path, "file.txt"), QByteArray("other edit\n"));
+    QVERIFY(window.notificationsForDiagnostics({}).join('\n').contains("reload the diff"));
 }
 
 void StagingLinesTest::theWindowDiscardsAHunkThroughItsOwnPath() {
@@ -333,7 +338,7 @@ void StagingLinesTest::stagingLinesOfANewFile() {
     QCOMPARE(diff.hunks.size(), std::size_t(1));
 
     QString error;
-    QVERIFY2(session.applyHunkSelection("new.txt", 0, {0}, RepoSession::HunkApply::Stage, anchorOf(diff, 0), &error),
+    QVERIFY2(session.applyHunkSelection("new.txt", 0, {0}, RepoSession::HunkApply::Stage, diff.hunks.at(0), &error),
              qPrintable(error));
 
     const QString staged = gitOut(m_path, {"show", ":new.txt"});
@@ -355,7 +360,7 @@ void StagingLinesTest::aFileWithoutTrailingNewlineKeepsIt() {
     QCOMPARE(diff.hunks.size(), std::size_t(1));
 
     QString error;
-    QVERIFY2(session.applyHunkSelection("noeol.txt", 0, {}, RepoSession::HunkApply::Stage, anchorOf(diff, 0), &error),
+    QVERIFY2(session.applyHunkSelection("noeol.txt", 0, {}, RepoSession::HunkApply::Stage, diff.hunks.at(0), &error),
              qPrintable(error));
     const QString staged = gitOut(m_path, {"show", ":noeol.txt"});
     QVERIFY(staged.contains("second-changed"));

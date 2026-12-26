@@ -214,7 +214,8 @@ public:
     std::vector<ChangedFile> workdirChangedFilesAgainst(const QString& revision) const;
     FileDiff workdirFileDiffAgainst(const QString& revision, const QString& path) const;
 
-    std::vector<BlameLine> blame(const QString& path, const QString& revision = {}) const;
+    std::vector<BlameLine> blame(const QString& path, const QString& revision = {},
+                                 bool staged = false, int lineLimit = 0) const;
     std::vector<FileHistoryEntry> fileHistory(const QString& path,
                                               const QString& revision = QString()) const;
     /// Delivers ordered batches on the session thread. Destroying receiver cancels delivery.
@@ -253,16 +254,6 @@ public:
     /// undoable: the operation log holds pointers, not content.
     bool discardAllChanges(QString* errorOut);
 
-    /// The hunk a reader acted on, as it was shown. A click can outlive the diff
-    /// it was made against; the session recomputes and refuses when the hunk is no
-    /// longer the one that was on screen, rather than stage the wrong change.
-    struct HunkAnchor {
-        int oldStart = 0;
-        int oldLines = 0;
-        int newStart = 0;
-        int newLines = 0;
-    };
-
     enum class HunkApply { Stage, Unstage, Discard };
 
     /// Moves a hunk, or a set of its lines, between the working tree and the index.
@@ -270,7 +261,7 @@ public:
     /// hunk. Staging is not recorded in the operation log: it is not a pointer the log
     /// can put back, and a discard destroys content the log never had.
     bool applyHunkSelection(const QString& path, int hunkIndex, const QVector<int>& lineIndices,
-                            HunkApply what, const HunkAnchor& expect, QString* errorOut);
+                            HunkApply what, const DiffHunk& expect, QString* errorOut);
 
     bool createCommit(const QString& message, QString* newCommitOut, QString* errorOut);
 
@@ -548,9 +539,11 @@ public:
 
     bool commitSigningEnabled() const;
 
-    /// What git says about a revision's signature; `status` is git's `%G?` letter
-    /// (`G` good, `N` none, `B` bad, …). Reading it runs the signature check.
-    CommitSignature commitSignature(const QString& revision) const;
+    /// Only read on selection since this also runs Git's signature check.
+    CommitMetadata commitMetadata(const QString& revision) const;
+    CommitSignature commitSignature(const QString& revision) const {
+        return commitMetadata(revision).signature;
+    }
 
     /// Appends an ignore pattern to `.gitignore` or the shared `info/exclude`.
     /// Writes a file, so it is guarded, not recorded: the operation log restores

@@ -1,34 +1,30 @@
 #include "ui/diff_view.h"
 
-#include "ui/skeleton.h"
-
 #include "core/diff_rows.h"
-#include "ui/diff_minimap.h"
-#include "ui/elided_label.h"
-#include "ui/syntax_highlight.h"
-
 #include "model/text_encoding.h"
-#include "model/word_diff.h"
 #include "theme/icons.h"
 #include "theme/theme.h"
+#include "ui/diff_minimap.h"
+#include "ui/diff_pane.h"
+#include "ui/elided_label.h"
+#include "ui/skeleton.h"
 #include "ui/themed_icons.h"
 
+#include <QAbstractTextDocumentLayout>
 #include <QButtonGroup>
 #include <QComboBox>
-#include <QFontDatabase>
 #include <QHBoxLayout>
-#include <QLabel>
 #include <QMenu>
+#include <QScopedValueRollback>
 #include <QScrollBar>
 #include <QShortcut>
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QTextBlock>
-#include <QTextBrowser>
 #include <QTextCursor>
 #include <QTextDocument>
+#include <QTimer>
 #include <QToolButton>
-#include <QUrl>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -37,57 +33,9 @@
 namespace gk {
 namespace {
 
-/// More than this and the viewer stops being a viewer: the diff is cut off and
-/// says so, rather than taking a second to lay out something nobody will read.
-constexpr int kMaxLines = 5000;
-
-QString escaped(const QString& text) {
-    return text.toHtmlEscaped();
-}
-
-/// The `<pre>` every diff/file/blame view opens with. The size comes from the
-/// theme so the reader's zoom reaches the diff too — the markup carries the
-/// monospace size, and a fixed one would ignore the preference.
-QString preStyle() {
-    return QStringLiteral("<pre style=\"font-family:'%2', monospace; font-size:%1px; margin:0; "
-                          "white-space:pre\">")
-        .arg(theme::monoFontPixelSize())
-        .arg(theme::uiFontFamily());
-}
-
-/// `top` laid over `bottom` at `alpha`. Used for the emphasis inside a changed
-/// line: the row already has the added/removed colour, and the changed words need
-/// to be visibly stronger without becoming a second, unrelated colour.
-QColor over(const QColor& top, const QColor& bottom, qreal alpha) {
-    return QColor(static_cast<int>(top.red() * alpha + bottom.red() * (1.0 - alpha)),
-                  static_cast<int>(top.green() * alpha + bottom.green() * (1.0 - alpha)),
-                  static_cast<int>(top.blue() * alpha + bottom.blue() * (1.0 - alpha)));
-}
-
-QString lineGutter(int oldLine, int newLine) {
-    const QString left = oldLine > 0 ? QString::number(oldLine) : QString();
-    const QString right = newLine > 0 ? QString::number(newLine) : QString();
-    return QStringLiteral("<span style=\"color:%1\">%2 %3</span> ")
-        .arg(theme::textDim().name(), left.rightJustified(5), right.rightJustified(5));
-}
-
-QString rowFor(const QString& body, const QColor& background, const QColor& colour,
-               const QString& marker) {
-    if (background.isValid()) {
-        return QStringLiteral("<span style=\"background:%1; color:%2\">%3%4</span>\n")
-            .arg(background.name(), colour.name(), marker, body);
-    }
-    return QStringLiteral("%1%2\n").arg(marker, body);
-}
-
-/// A hunk's inline control: a link the browser turns into a signal rather than a
-/// navigation. `host` is `hunk` for staging and `discard` for throwing the change away.
-QString hunkChip(int hunkIndex, const QString& host, const QString& label) {
-    return QStringLiteral(
-               " <a href=\"gk://%1/%2\" style=\"color:%3; text-decoration:none\">%4</a>")
-        .arg(host)
-        .arg(hunkIndex)
-        .arg(theme::accent().name(), label);
+int firstLine(int start, int count) {
+    // In a zero-length range Git names the line before the insertion.
+    return count == 0 ? start + 1 : start;
 }
 
 } // namespace
@@ -96,7 +44,7 @@ DiffView::DiffView(QWidget* parent) : QWidget(parent) {
     buildUi();
     fitToolbar();
     auto* split = new QShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+S")), this);
-    connect(split, &QShortcut::activated, this, [this] { setSplitView(!m_split); });
+    connect(split, &QShortcut::activated, this, [this] { setSplitView(!splitView()); });
 }
 
 void DiffView::buildUi() {
@@ -111,6 +59,7 @@ void DiffView::buildUi() {
     barLayout->setSpacing(6);
 
     m_pathLabel = new ElidedLabel(bar);
+    m_pathLabel->setTextFormat(Qt::PlainText);
     m_pathLabel->setStyleSheet(QStringLiteral("color: %1;").arg(theme::text().name()));
     barLayout->addWidget(m_pathLabel);
 
@@ -185,9 +134,9 @@ void DiffView::buildUi() {
         m_encoding->addItem(codec, codec);
     }
     m_encoding->setToolTip(QStringLiteral("Encoding of the file's bytes"));
-    m_encoding->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+    m_encoding->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     m_encoding->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-    m_encoding->setMinimumWidth(140);
+    m_encoding->setMinimumContentsLength(11);
     barLayout->addWidget(m_encoding);
 
     m_close = new QToolButton(bar);
@@ -199,31 +148,22 @@ void DiffView::buildUi() {
 
     layout->addWidget(bar);
 
-    auto makeBrowser = [this](const QString& placeholder) {
-        auto* browser = new QTextBrowser(this);
-        browser->setReadOnly(true);
-        browser->setLineWrapMode(QTextEdit::NoWrap);
-        browser->setFont(theme::monoFont());
-        browser->setPlaceholderText(placeholder);
-        // The per-hunk "Stage hunk"/"Unstage hunk" controls are links. A browser would
-        // otherwise try to navigate to them and wipe the diff; anchorClicked is what
-        // turns a click into a signal instead.
-        browser->setOpenLinks(false);
-        browser->setOpenExternalLinks(false);
-        browser->setContextMenuPolicy(Qt::CustomContextMenu);
-        return browser;
-    };
-
     m_pages = new QStackedWidget(this);
 
     m_skeleton = new Skeleton(m_pages, Skeleton::Shape::List);
 
-    m_text = makeBrowser(QStringLiteral("Select a file to see its changes"));
+    m_text = new DiffPane(this, DiffPane::Unified);
     m_pages->addWidget(m_text);
 
     m_splitter = new QSplitter(Qt::Horizontal, this);
-    m_textLeft = makeBrowser(QStringLiteral("Select a file to see its changes"));
-    m_textRight = makeBrowser(QString());
+    m_alignment = new QTimer(this);
+    m_alignment->setSingleShot(true);
+    connect(m_alignment, &QTimer::timeout, this, &DiffView::alignSplitRows);
+    m_textLeft = new DiffPane(this, DiffPane::Left);
+    m_textRight = new DiffPane(this, DiffPane::Right);
+    for (auto* pane : {m_textLeft, m_textRight}) {
+        connect(pane->horizontalScrollBar(), &QScrollBar::rangeChanged, this, [this] { m_alignment->start(); });
+    }
     m_splitter->addWidget(m_textLeft);
     m_splitter->addWidget(m_textRight);
     m_splitter->setChildrenCollapsible(false);
@@ -240,43 +180,13 @@ void DiffView::buildUi() {
         layout->addLayout(centre, 1);
     }
 
-    const auto onAnchor = [this](const QUrl& url) {
-        if (url.scheme() != QStringLiteral("gk")) {
-            return;
-        }
-        if (url.host() == QStringLiteral("blame")) {
-            // The path of a blame link is the commit id, not a hunk index.
-            emit commitActivated(url.path().mid(1));
-            return;
-        }
-        bool ok = false;
-        const int hunkIndex = url.path().mid(1).toInt(&ok);
-        if (!ok) {
-            return;
-        }
-        if (url.host() == QStringLiteral("hunk")) {
-            emitStaging(hunkIndex, {});
-        } else if (url.host() == QStringLiteral("discard")) {
-            emitDiscard(hunkIndex, {});
-        }
-    };
-    connect(m_text, &QTextBrowser::anchorClicked, this, onAnchor);
-    connect(m_textLeft, &QTextBrowser::anchorClicked, this, onAnchor);
-
-    connect(m_text, &QWidget::customContextMenuRequested, this,
-            [this](const QPoint& pos) { showHunkMenu(m_text, m_lineMap, pos); });
-    connect(m_textLeft, &QWidget::customContextMenuRequested, this,
-            [this](const QPoint& pos) { showHunkMenu(m_textLeft, m_lineMap, pos); });
-    connect(m_textRight, &QWidget::customContextMenuRequested, this,
-            [this](const QPoint& pos) { showHunkMenu(m_textRight, m_lineMapRight, pos); });
-
     connect(m_textLeft->verticalScrollBar(), &QScrollBar::valueChanged, this,
             [this] { syncScrollFrom(m_textLeft); });
     connect(m_textRight->verticalScrollBar(), &QScrollBar::valueChanged, this,
             [this] { syncScrollFrom(m_textRight); });
 
     connect(m_minimap, &DiffMinimap::scrubbed, this, [this](qreal fraction) {
-        QTextBrowser* active = m_split ? m_textLeft : m_text;
+        DiffPane* active = splitView() ? m_textLeft : m_text;
         QScrollBar* bar = active->verticalScrollBar();
         const int total = bar->maximum() + bar->pageStep();
         if (total <= 0) {
@@ -285,49 +195,33 @@ void DiffView::buildUi() {
         const int value = static_cast<int>(fraction * total - bar->pageStep() / 2.0);
         bar->setValue(std::clamp(value, 0, bar->maximum()));
     });
-    for (QTextBrowser* browser : {m_text, m_textLeft, m_textRight}) {
+    for (DiffPane* browser : {m_text, m_textLeft, m_textRight}) {
+        connect(browser, &QWidget::customContextMenuRequested, this,
+                [this, browser](const QPoint& pos) { showHunkMenu(browser, pos); });
         connect(browser->verticalScrollBar(), &QScrollBar::valueChanged, this,
-                [this] { updateMinimapViewport(); });
+                [this, browser] {
+                    if (browser == (splitView() ? m_textLeft : m_text)) {
+                        updateMinimapViewport();
+                        if (!m_rebuilding && !loading()) {
+                            emit positionChanged();
+                        }
+                    }
+                });
         connect(browser->verticalScrollBar(), &QScrollBar::rangeChanged, this,
                 [this] { updateMinimapViewport(); });
     }
 
-    connect(m_diffMode, &QToolButton::toggled, this, [this](bool on) {
-        if (on) {
-            m_fileView = false;
-            m_split = false;
-            m_blame = false;
-            rebuild();
+    connect(modes, &QButtonGroup::buttonToggled, this, [this](QAbstractButton* button, bool on) {
+        if (!on) {
+            return;
         }
-    });
-    connect(m_splitMode, &QToolButton::toggled, this, [this](bool on) {
-        if (on) {
-            m_fileView = false;
-            m_split = true;
-            m_blame = false;
-            rebuild();
-        }
-    });
-    connect(m_fileMode, &QToolButton::toggled, this, [this](bool on) {
-        if (on) {
-            m_fileView = true;
-            m_split = false;
-            m_blame = false;
-            rebuild();
-        }
-    });
-    connect(m_blameMode, &QToolButton::toggled, this, [this](bool on) {
-        if (on) {
-            m_fileView = false;
-            m_split = false;
-            m_blame = true;
-            m_pages->setCurrentWidget(m_text);
-            const bool requestBlame = !m_document.contentDeferred;
-            rebuild();
-            if (requestBlame) {
-                emit blameRequested(m_document.path);
-            }
-        }
+        m_mode = button == m_blameMode ? Mode::Blame
+               : button == m_fileMode ? Mode::File
+               : button == m_splitMode ? Mode::Split : Mode::Unified;
+        m_blameRequested = false;
+        rebuild();
+        requestBlame();
+        emit modeChanged();
     });
     connect(m_wrapMode, &QToolButton::toggled, this, [this](bool on) { setWrap(on); });
     connect(m_previous, &QToolButton::clicked, this, [this] { goToPreviousChange(); });
@@ -356,39 +250,43 @@ void DiffView::goToPreviousChange() {
     gotoChange(-1);
 }
 
-void DiffView::setFileView(bool on) {
-    if (on) {
-        m_fileMode->setChecked(true);
-    } else {
-        m_diffMode->setChecked(true);
-    }
-}
-
-void DiffView::setSplitView(bool on) {
-    if (on) {
-        m_splitMode->setChecked(true);
-    } else {
-        m_diffMode->setChecked(true);
-    }
-}
-
-void DiffView::setBlameView(bool on) {
-    if (on) {
-        m_blameMode->setChecked(true);
-    } else {
-        m_diffMode->setChecked(true);
+void DiffView::setMode(Mode mode) {
+    switch (mode) {
+    case Mode::Unified: m_diffMode->setChecked(true); break;
+    case Mode::Split: m_splitMode->setChecked(true); break;
+    case Mode::File: m_fileMode->setChecked(true); break;
+    case Mode::Blame: m_blameMode->setChecked(true); break;
     }
 }
 
 void DiffView::setBlame(std::vector<BlameLine> lines) {
     m_blameByLine.clear();
-    m_blameByLine.reserve(lines.size());
+    m_blameByLine.reserve(std::min<int>(kMaxLines, lines.size()));
     for (BlameLine& line : lines) {
-        m_blameByLine.insert(line.finalLine, std::move(line));
+        if (line.finalLine > 0 && line.finalLine <= kMaxLines) {
+            m_blameByLine.insert(line.finalLine, std::move(line));
+        }
     }
-    if (m_blame) {
-        rebuild();
+    if (blameView()) {
+        m_text->resetControls();
     }
+}
+
+void DiffView::requestBlame() {
+    if (!blameView() || !isVisible() || loading() || m_blameRequested || !m_blameByLine.isEmpty() ||
+        m_document.path.isEmpty() || m_document.contentDeferred || !m_contentLines) {
+        return;
+    }
+    m_blameRequested = true;
+    if (m_document.staging != Staging::None && (m_document.diff.kind == ChangeKind::Untracked ||
+                                                m_document.diff.kind == ChangeKind::Added)) {
+        for (int i = 1; i <= std::min(kMaxLines, m_contentLines); ++i) {
+            m_blameByLine.insert(i, BlameLine{{}, {}, {}, 0, i, 0, true});
+        }
+        m_text->resetControls();
+        return;
+    }
+    emit blameRequested(m_document.path, std::min(kMaxLines, m_contentLines));
 }
 
 void DiffView::setWrap(bool on) {
@@ -397,17 +295,15 @@ void DiffView::setWrap(bool on) {
         const QSignalBlocker block(m_wrapMode);
         m_wrapMode->setChecked(on);
     }
-    // The widget-level wrap is what makes a soft-wrapped line scrollable; the markup's
-    // `white-space` is what lets the browser wrap at all, and both have to agree.
     const QTextEdit::LineWrapMode mode = on ? QTextEdit::WidgetWidth : QTextEdit::NoWrap;
-    for (QTextBrowser* browser : {m_text, m_textLeft, m_textRight}) {
+    for (DiffPane* browser : {m_text, m_textLeft, m_textRight}) {
         browser->setLineWrapMode(mode);
     }
     rebuild();
 }
 
 int DiffView::splitPaneBlocks(int pane) const {
-    QTextBrowser* browser = pane == 0 ? m_textLeft : m_textRight;
+    DiffPane* browser = pane == 0 ? m_textLeft : m_textRight;
     return browser ? browser->document()->blockCount() : 0;
 }
 
@@ -441,12 +337,37 @@ void DiffView::show(Document document) {
     m_skeleton->setActive(false);
     m_blameByLine.clear();
     m_document = std::move(document);
+    m_expanded.clear();
+    const auto& bytes = m_document.hasWorking ? m_document.workingContent : m_document.revisionContent;
+    m_contentLines = static_cast<int>(std::count(bytes.begin(), bytes.end(), '\n')) +
+                     (!bytes.empty() && bytes.back() != '\n');
     m_currentHunk = -1;
-    const bool requestBlame = m_blame && !m_document.contentDeferred;
+    m_blameRequested = false;
     rebuild();
-    if (requestBlame) {
-        emit blameRequested(m_document.path);
+    emit documentShown();
+    requestBlame();
+}
+
+DiffView::Position DiffView::position() const {
+    auto* pane = splitView() ? m_textLeft : m_text;
+    return {pane->verticalScrollBar()->value(), m_expanded};
+}
+
+void DiffView::restorePosition(const Position& position) {
+    if (loading()) {
+        return;
     }
+    if (m_expanded != position.expanded) {
+        m_expanded = position.expanded;
+        rebuild();
+    }
+    auto* pane = splitView() ? m_textLeft : m_text;
+    pane->verticalScrollBar()->setValue(position.scroll);
+}
+
+void DiffView::showEvent(QShowEvent* event) {
+    QWidget::showEvent(event);
+    requestBlame();
 }
 
 void DiffView::resizeEvent(QResizeEvent* event) {
@@ -482,14 +403,10 @@ void DiffView::clear() {
     m_skeleton->setActive(false);
     m_blameByLine.clear();
     m_document = Document{};
-    m_hunkHeaders.clear();
+    m_expanded.clear();
+    m_contentLines = 0;
     m_currentHunk = -1;
-    m_pathLabel->setFullText(QString());
-    if (m_split) {
-        showSplitMessage(QStringLiteral("Select a file to see its changes"));
-    } else {
-        showMessage(QStringLiteral("Select a file to see its changes"));
-    }
+    rebuild();
 }
 
 void DiffView::refreshTheme() {
@@ -506,13 +423,25 @@ QString DiffView::decodeBytes(const std::string& bytes) const {
 }
 
 void DiffView::rebuild() {
+    QScopedValueRollback building(m_rebuilding, true);
+    m_hunkBlocks.clear();
+    if (splitView() && m_pages->currentWidget() == m_text) {
+        m_text->reset();
+        m_text->clear();
+    } else if (!splitView() && m_pages->currentWidget() == m_splitter) {
+        for (auto* pane : {m_textLeft, m_textRight}) {
+            pane->reset();
+            pane->clear();
+        }
+    }
+    m_pages->setCurrentWidget(splitView() ? static_cast<QWidget*>(m_splitter) : m_text);
     if (m_document.path.isEmpty()) {
         m_pathLabel->setFullText(QString());
         showMessage(QStringLiteral("Select a file to see its changes"));
         return;
     }
 
-    if (m_document.contentDeferred && (m_fileView || m_blame)) {
+    if (m_document.contentDeferred && (fileView() || blameView())) {
         emit contentRequested(m_document.path);
         return;
     }
@@ -538,517 +467,291 @@ void DiffView::rebuild() {
     }
 
     m_pathLabel->setFullText(m_document.path);
+    if (!m_document.contentLabel.isEmpty()) {
+        m_pathLabel->setToolTip(m_document.path + QLatin1Char('\n') + m_document.contentLabel);
+    }
 
     m_fileMode->setEnabled(m_document.contentDeferred || m_document.hasRevision || m_document.hasWorking);
-    m_splitMode->setEnabled(!m_fileView);
-    const bool navigating = !m_fileView && !m_split && !m_document.diff.hunks.empty();
+    const bool navigating = !fileView() && !blameView() && !m_document.diff.hunks.empty();
     m_previous->setEnabled(navigating);
     m_next->setEnabled(navigating);
 
-    if (m_fileView) {
-        m_pages->setCurrentWidget(m_text);
-        updateHunkHeaders();
-        m_lineMap.clear(); // the File View has no hunks to stage
-        m_lineMapRight.clear();
-        m_text->setHtml(renderContent());
-        updateMinimap();
-        return;
-    }
-
-    if (m_blame) {
-        m_pages->setCurrentWidget(m_text);
-        updateHunkHeaders();
-        m_lineMap.clear();
-        m_lineMapRight.clear();
-        const QString html = renderBlame();
-        if (html.isEmpty()) {
-            showMessage(QStringLiteral("No blame for this file."));
-        } else {
-            m_text->setHtml(html);
-        }
-        updateMinimap();
-        return;
-    }
-
-    updateHunkHeaders();
-    if (m_split) {
-        m_pages->setCurrentWidget(m_splitter);
-        if (m_document.diff.binary) {
-            showSplitMessage(QStringLiteral("Binary file — no line diff available."));
-            return;
-        }
-        if (m_document.diff.hunks.empty()) {
-            showSplitMessage(QStringLiteral("No changes."));
-            return;
-        }
-        m_textLeft->setHtml(renderSplit(true));
-        m_textRight->setHtml(renderSplit(false));
-        // A fresh document starts at the top; without this the panes keep the old
-        // scroll position of whatever file was shown before.
-        m_textLeft->verticalScrollBar()->setValue(0);
-        m_textRight->verticalScrollBar()->setValue(0);
-        updateMinimap();
-        return;
-    }
-
-    m_pages->setCurrentWidget(m_text);
-    m_lineMapRight.clear();
-    if (m_document.diff.binary) {
+    if (fileView() || blameView()) {
+        renderContent();
+    } else if (m_document.diff.binary) {
         showMessage(QStringLiteral("Binary file — no line diff available."));
-        return;
-    }
-    if (m_document.diff.hunks.empty()) {
+    } else if (m_document.diff.hunks.empty()) {
         showMessage(QStringLiteral("No changes."));
+    } else {
+        renderChanges();
+    }
+}
+
+void DiffView::showMessage(const QString& text) {
+    m_previous->setEnabled(false);
+    m_next->setEnabled(false);
+    auto* pane = splitView() ? m_textLeft : m_text;
+    pane->reset();
+    pane->append({DiffPane::Row::Notice}, text);
+    pane->finish();
+    if (splitView()) {
+        m_textRight->reset();
+        m_textRight->finish();
+    }
+    updateMinimap();
+}
+
+void DiffView::renderContent() {
+    const auto& bytes = m_document.hasWorking ? m_document.workingContent : m_document.revisionContent;
+    if (bytes.empty()) {
+        showMessage(blameView() ? QStringLiteral("No blame for this file.")
+                            : QStringLiteral("%1 has no content here.").arg(m_document.path));
         return;
     }
-    m_text->setHtml(renderDiff());
-    updateMinimap();
-}
-
-void DiffView::showMessage(const QString& html) {
-    m_lineMap.clear();
-    m_lineMapRight.clear();
-    m_text->setHtml(QStringLiteral("<p style=\"color:%1\">%2</p>")
-                        .arg(theme::textDim().name(), html));
-    updateMinimap();
-}
-
-void DiffView::showSplitMessage(const QString& html) {
-    m_lineMap.clear();
-    m_lineMapRight.clear();
-    m_textLeft->setHtml(QStringLiteral("<p style=\"color:%1\">%2</p>")
-                            .arg(theme::textDim().name(), html));
-    m_textRight->clear();
-    updateMinimap();
-}
-
-void DiffView::updateHunkHeaders() {
-    m_hunkHeaders.clear();
-    for (const DiffHunk& hunk : m_document.diff.hunks) {
-        m_hunkHeaders.push_back(QStringLiteral("@@ -%1,%2 +%3,%4 @@")
-                                    .arg(hunk.oldStart)
-                                    .arg(hunk.oldLines)
-                                    .arg(hunk.newStart)
-                                    .arg(hunk.newLines));
+    m_text->reset();
+    const QString text = decodeBytes(bytes);
+    qsizetype start = 0;
+    for (int line = 1; start < text.size(); ++line) {
+        if (line > kMaxLines) {
+            m_text->append({DiffPane::Row::Notice}, QStringLiteral("… file truncated at %1 lines").arg(kMaxLines));
+            break;
+        }
+        const qsizetype end = text.indexOf(QLatin1Char('\n'), start);
+        m_text->append({DiffPane::Row::Code, -1, -1, 0, line}, text.mid(start, end - start));
+        if (end < 0) {
+            break;
+        }
+        start = end + 1;
     }
+    m_text->finish();
+    updateMinimap();
 }
 
-QString DiffView::renderDiff() {
-    QString html = preStyle();
+void DiffView::renderChanges() {
+    using Row = DiffPane::Row;
+    DiffPane* pane = splitView() ? m_textLeft : m_text;
+    pane->reset();
+    if (splitView()) {
+        m_textRight->reset();
+    }
+    const auto both = [&](Row row, const QString& text = {}) {
+        pane->append(row, text);
+        if (splitView()) {
+            m_textRight->append(row, text);
+        }
+    };
+    const auto& bytes = m_document.hasWorking ? m_document.workingContent : m_document.revisionContent;
+    int nextOld = 1;
+    int nextNew = 1;
+    int scanned = 1;
+    std::size_t offset = 0;
+    const auto gap = [&](int index, int count, bool tail) {
+        if (m_expanded.value(index, -1) >= count) {
+            m_expanded.remove(index);
+        }
+        const bool open = m_expanded.contains(index);
+        if (count > 0 && (open || tail)) {
+            both({Row::Gap, index, -1, 0, 0, -1, count});
+        }
+        if (count > 0 && open) {
+            const int from = m_expanded.value(index);
+            const int end = std::min(count, from + kMaxLines);
+            while (scanned < nextNew + end && offset < bytes.size()) {
+                const std::size_t nl = bytes.find('\n', offset);
+                if (scanned >= nextNew + from) {
+                    const int old = nextOld + (scanned - nextNew);
+                    both({Row::Code, -1, -1, old, scanned}, decodeBytes(bytes.substr(offset, nl - offset)));
+                }
+                offset = nl == std::string::npos ? bytes.size() : nl + 1;
+                ++scanned;
+            }
+        }
+        if (!tail) {
+            m_hunkBlocks.push_back(pane->rows().size());
+            both({Row::Header, index, -1, 0, 0, -1, open ? 0 : count});
+        }
+    };
+
     int emitted = 0;
     bool truncated = false;
-    m_lineMap.clear();
-
-    const Language language = languageForPath(m_document.path);
-    const QString removedEmphasis = over(theme::diffRemovedFg(), theme::diffRemovedBg(), 0.38).name();
-    const QString addedEmphasis = over(theme::diffAddedFg(), theme::diffAddedBg(), 0.38).name();
-
-    const bool stageable = m_document.staging != Staging::None;
-    const QString stageLabel = m_document.staging == Staging::Stage ? QStringLiteral("Stage hunk")
-                                                                   : QStringLiteral("Unstage hunk");
-
-    for (std::size_t hi = 0; hi < m_document.diff.hunks.size(); ++hi) {
-        if (emitted >= kMaxLines) {
+    for (int hi = 0; hi < changeCount(); ++hi) {
+        if (emitted == kMaxLines) {
             truncated = true;
             break;
         }
         const DiffHunk& hunk = m_document.diff.hunks[hi];
-        // A fresh state per hunk: the lines a hunk skips are the lines this renderer
-        // never sees, and pretending otherwise colours the rest of the file wrong.
-        HighlightState state;
-        html += QStringLiteral("<span style=\"background:%1; color:%2\">%3</span>")
-                    .arg(over(theme::diffHeader(), theme::surface(), 0.14).name(),
-                         theme::diffHeader().name(),
-                         escaped(QStringLiteral("@@ -%1,%2 +%3,%4 @@")
-                                     .arg(hunk.oldStart)
-                                     .arg(hunk.oldLines)
-                                     .arg(hunk.newStart)
-                                     .arg(hunk.newLines)));
-        if (stageable) {
-            html += hunkChip(static_cast<int>(hi), QStringLiteral("hunk"), stageLabel);
-            if (m_document.offerDiscard) {
-                html += hunkChip(static_cast<int>(hi), QStringLiteral("discard"),
-                                 QStringLiteral("Discard hunk"));
-            }
-        }
-        html += QLatin1Char('\n');
-        m_lineMap.push_back({static_cast<int>(hi), -1});
+        const int oldStart = firstLine(hunk.oldStart, hunk.oldLines);
+        const int newStart = firstLine(hunk.newStart, hunk.newLines);
+        const int skipped = newStart - nextNew;
+        const bool available = skipped > 0 && skipped == oldStart - nextOld
+                               && newStart - 1 <= m_contentLines;
+        gap(hi, available ? skipped : 0, false);
+        nextOld = oldStart + hunk.oldLines;
+        nextNew = newStart + hunk.newLines;
 
-        // A block of removed lines and the block of added lines that follows are the
-        // same edit seen from both sides, so they are paired line by line and the
-        // words that moved are emphasised. Which line pairs with which comes from the
-        // same alignment the side-by-side view is built from, so the two modes cannot
-        // disagree about what changed.
-        const std::vector<DiffLine>& lines = hunk.lines;
-        const std::size_t visible = std::min(lines.size(), static_cast<std::size_t>(kMaxLines - emitted));
-        truncated = visible < lines.size();
-        std::vector<int> partner(visible, -1);
-        for (const DiffRow& row : alignedRows(hunk, visible)) {
-            if (row.left >= 0 && static_cast<std::size_t>(row.left) < visible) {
-                partner[row.left] = row.right;
-            }
-            if (row.right >= 0 && static_cast<std::size_t>(row.right) < visible) {
-                partner[row.right] = row.left;
-            }
-        }
-
-        std::size_t index = 0;
-        while (index < visible) {
-            if (lines[index].kind == DiffLineKind::Context) {
-                const QString text = renderHighlightedLine(decodeBytes(lines[index].text), language, state);
-                html += lineGutter(lines[index].oldLine, lines[index].newLine) + text + QLatin1Char('\n');
-                m_lineMap.push_back({static_cast<int>(hi), static_cast<int>(index)});
-                ++index;
-                ++emitted;
-                continue;
-            }
-
-            const std::size_t removedStart = index;
-            while (index < visible && lines[index].kind == DiffLineKind::Removed) {
-                ++index;
-            }
-            const std::size_t addedStart = index;
-            while (index < visible && lines[index].kind == DiffLineKind::Added) {
-                ++index;
-            }
-            const std::size_t removedCount = addedStart - removedStart;
-            const std::size_t addedCount = index - addedStart;
-
-            for (std::size_t i = 0; i < removedCount; ++i) {
-                const std::size_t at = removedStart + i;
-                const DiffLine& line = lines[at];
-                const QString text = decodeBytes(line.text);
-                QString body;
-                const int other = partner[at];
-                if (other >= 0) {
-                    const QString counterpart =
-                        decodeBytes(lines[static_cast<std::size_t>(other)].text);
-                    const WordDiff words = wordDiff(text, counterpart);
-                    // The words that changed are laid over the syntax colours rather
-                    // than nested inside them: one wrap per piece, both attributes.
-                    body = renderHighlightedLine(text, language, state,
-                                                 emphasisRanges(words.before), removedEmphasis);
-                } else {
-                    body = renderHighlightedLine(text, language, state);
-                }
-                html += lineGutter(line.oldLine, line.newLine) +
-                        rowFor(body, theme::diffRemovedBg(), theme::diffRemovedFg(),
-                               QStringLiteral("-"));
-                m_lineMap.push_back({static_cast<int>(hi), static_cast<int>(at)});
-                ++emitted;
-            }
-            for (std::size_t i = 0; i < addedCount; ++i) {
-                const std::size_t at = addedStart + i;
-                const DiffLine& line = lines[at];
-                const QString text = decodeBytes(line.text);
-                QString body;
-                const int other = partner[at];
-                if (other >= 0) {
-                    const QString counterpart =
-                        decodeBytes(lines[static_cast<std::size_t>(other)].text);
-                    const WordDiff words = wordDiff(counterpart, text);
-                    body = renderHighlightedLine(text, language, state, emphasisRanges(words.after),
-                                                 addedEmphasis);
-                } else {
-                    body = renderHighlightedLine(text, language, state);
-                }
-                html += lineGutter(line.oldLine, line.newLine) +
-                        rowFor(body, theme::diffAddedBg(), theme::diffAddedFg(),
-                               QStringLiteral("+"));
-                m_lineMap.push_back({static_cast<int>(hi), static_cast<int>(at)});
-                ++emitted;
-            }
-        }
-    }
-
-    if (truncated) {
-        html += QStringLiteral("<span style=\"color:%1\">… diff truncated at %2 lines</span>\n")
-                    .arg(theme::textDim().name())
-                    .arg(kMaxLines);
-    }
-    if (m_wrap) {
-        html.replace(QStringLiteral("white-space:pre\""),
-                     QStringLiteral("white-space:pre-wrap\""));
-    }
-    html += QStringLiteral("</pre>");
-    return html;
-}
-
-QString DiffView::renderContent() const {
-    const std::string& bytes = m_document.hasWorking ? m_document.workingContent
-                                                     : m_document.revisionContent;
-    if (bytes.empty()) {
-        return QStringLiteral("<p style=\"color:%1\">%2 has no content here.</p>")
-            .arg(theme::textDim().name(), escaped(m_document.path));
-    }
-
-    QString html = preStyle();
-    const QStringList lines = decodeBytes(bytes).split(QLatin1Char('\n'));
-    // One state for the whole file: a block comment or a triple-quoted string opens
-    // on one line and closes on another, and the colour has to carry across.
-    const Language language = languageForPath(m_document.path);
-    HighlightState state;
-    for (int i = 0; i < lines.size(); ++i) {
-        if (i >= kMaxLines) {
-            html += QStringLiteral("<span style=\"color:%1\">… file truncated at %2 lines</span>\n")
-                        .arg(theme::textDim().name())
-                        .arg(kMaxLines);
-            break;
-        }
-        html += lineGutter(i + 1, 0) + renderHighlightedLine(lines.at(i), language, state) +
-                QLatin1Char('\n');
-    }
-    if (m_wrap) {
-        html.replace(QStringLiteral("white-space:pre\""),
-                     QStringLiteral("white-space:pre-wrap\""));
-    }
-    html += QStringLiteral("</pre>");
-    return html;
-}
-
-QString DiffView::renderSplit(bool left) {
-    QString html = preStyle();
-    QVector<QPair<int, int>>& map = left ? m_lineMap : m_lineMapRight;
-    map.clear();
-
-    const Language language = languageForPath(m_document.path);
-    const QString removedEmphasis = over(theme::diffRemovedFg(), theme::diffRemovedBg(), 0.38).name();
-    const QString addedEmphasis = over(theme::diffAddedFg(), theme::diffAddedBg(), 0.38).name();
-    const QString filler = QStringLiteral("<span style=\"background:%1\">%2</span>")
-                               .arg(theme::surfaceAlt().name(), QStringLiteral("&nbsp;"));
-
-    const bool stageable = left && m_document.staging != Staging::None;
-    const QString stageLabel = m_document.staging == Staging::Stage ? QStringLiteral("Stage hunk")
-                                                                   : QStringLiteral("Unstage hunk");
-
-    int emitted = 0;
-    bool truncated = false;
-    for (std::size_t hi = 0; hi < m_document.diff.hunks.size(); ++hi) {
-        if (emitted >= kMaxLines) {
-            truncated = true;
-            break;
-        }
-        const DiffHunk& hunk = m_document.diff.hunks[hi];
-        html += QStringLiteral("<span style=\"background:%1; color:%2\">%3</span>")
-                    .arg(over(theme::diffHeader(), theme::surface(), 0.14).name(),
-                         theme::diffHeader().name(),
-                         escaped(QStringLiteral("@@ -%1,%2 +%3,%4 @@")
-                                     .arg(hunk.oldStart)
-                                     .arg(hunk.oldLines)
-                                     .arg(hunk.newStart)
-                                     .arg(hunk.newLines)));
-        if (stageable) {
-            html += hunkChip(static_cast<int>(hi), QStringLiteral("hunk"), stageLabel);
-            if (m_document.offerDiscard) {
-                html += hunkChip(static_cast<int>(hi), QStringLiteral("discard"),
-                                 QStringLiteral("Discard hunk"));
-            }
-        }
-        html += QLatin1Char('\n');
-        map.push_back({static_cast<int>(hi), -1});
-
-        HighlightState state;
-        for (const DiffRow& row : alignedRows(hunk, kMaxLines - emitted + 1)) {
-            if (emitted >= kMaxLines) {
-                truncated = true;
-                break;
-            }
-            const int index = left ? row.left : row.right;
+        const auto append = [&](DiffPane* target, int index, int partner) {
             if (index < 0) {
-                html += lineGutter(0, 0) + filler + QLatin1Char('\n');
-                map.push_back({static_cast<int>(hi), -1});
+                target->append({Row::Filler, hi});
+                return;
+            }
+            const auto& line = hunk.lines[index];
+            target->append({Row::Code, hi, index, line.oldLine, line.newLine,
+                            partner == index ? -1 : partner, 0, line.kind}, decodeBytes(line.text));
+        };
+        const int room = kMaxLines - emitted;
+        const auto aligned = alignedRows(hunk, room + 1);
+        if (splitView()) {
+            for (const DiffRow& row : aligned) {
+                if (emitted == kMaxLines) {
+                    truncated = true;
+                    break;
+                }
+                append(pane, row.left, row.right);
+                append(m_textRight, row.right, row.left);
                 ++emitted;
-                continue;
             }
-            const DiffLine& line = hunk.lines[static_cast<std::size_t>(index)];
-            if (line.kind == DiffLineKind::Context) {
-                const QString text = renderHighlightedLine(decodeBytes(line.text), language, state);
-                html += left ? lineGutter(line.oldLine, 0) + text + QLatin1Char('\n')
-                             : lineGutter(0, line.newLine) + text + QLatin1Char('\n');
-                map.push_back({static_cast<int>(hi), index});
-                ++emitted;
-                continue;
+        } else {
+            const int shown = std::min<int>(room, hunk.lines.size());
+            QVector<int> partner(shown, -1);
+            for (const DiffRow& row : aligned) {
+                if (row.left >= 0 && row.left < shown) {
+                    partner[row.left] = row.right;
+                }
+                if (row.right >= 0 && row.right < shown) {
+                    partner[row.right] = row.left;
+                }
             }
-            const int counterpart = left ? row.right : row.left;
-            QString body;
-            if (counterpart >= 0) {
-                const QString mine = decodeBytes(line.text);
-                const QString other =
-                    decodeBytes(hunk.lines[static_cast<std::size_t>(counterpart)].text);
-                const WordDiff words = left ? wordDiff(mine, other) : wordDiff(other, mine);
-                body = renderHighlightedLine(mine, language, state,
-                                             emphasisRanges(left ? words.before : words.after),
-                                             left ? removedEmphasis : addedEmphasis);
-            } else {
-                body = renderHighlightedLine(decodeBytes(line.text), language, state);
+            for (int i = 0; i < shown; ++i) {
+                append(pane, i, partner.at(i));
             }
-            if (left) {
-                html += lineGutter(line.oldLine, 0) +
-                        rowFor(body, theme::diffRemovedBg(), theme::diffRemovedFg(),
-                               QStringLiteral("-"));
-            } else {
-                html += lineGutter(0, line.newLine) +
-                        rowFor(body, theme::diffAddedBg(), theme::diffAddedFg(),
-                               QStringLiteral("+"));
-            }
-            map.push_back({static_cast<int>(hi), index});
-            ++emitted;
+            emitted += shown;
+            truncated = shown < static_cast<int>(hunk.lines.size());
         }
     }
-
     if (truncated) {
-        html += QStringLiteral("<span style=\"color:%1\">… diff truncated at %2 lines</span>\n")
-                    .arg(theme::textDim().name())
-                    .arg(kMaxLines);
+        both({Row::Notice}, QStringLiteral("… diff truncated at %1 lines").arg(kMaxLines));
+    } else if (nextNew <= m_contentLines) {
+        gap(changeCount(), m_contentLines - nextNew + 1, true);
     }
-    if (m_wrap) {
-        html.replace(QStringLiteral("white-space:pre\""),
-                     QStringLiteral("white-space:pre-wrap\""));
+    pane->finish();
+    if (splitView()) {
+        m_textRight->finish();
+        m_alignment->start();
     }
-    html += QStringLiteral("</pre>");
-    return html;
+    updateMinimap();
 }
 
-QString DiffView::renderBlame() const {
-    const std::string& bytes =
-        m_document.hasWorking ? m_document.workingContent : m_document.revisionContent;
-    if (bytes.empty()) {
-        return {};
+void DiffView::toggleContext(int gap, int offset) {
+    if (loading() || blameView() || fileView()) {
+        return;
     }
-    const QStringList lines = decodeBytes(bytes).split(QLatin1Char('\n'));
-    const Language language = languageForPath(m_document.path);
-    HighlightState state;
-
-    QString html = preStyle();
-    for (int i = 0; i < lines.size(); ++i) {
-        if (i >= kMaxLines) {
-            html += QStringLiteral("<span style=\"color:%1\">… file truncated at %2 lines</span>\n")
-                        .arg(theme::textDim().name())
-                        .arg(kMaxLines);
-            break;
-        }
-        const auto entry = m_blameByLine.constFind(i + 1);
-        QString gutter;
-        if (entry == m_blameByLine.constEnd()) {
-            gutter = QStringLiteral("<span style=\"color:%1\">%2</span> ")
-                         .arg(theme::textDim().name(), QString(22, QLatin1Char(' ')));
-        } else {
-            const BlameLine& blame = entry.value();
-            if (blame.uncommitted) {
-                gutter = QStringLiteral("<span style=\"color:%1\">%2</span> ")
-                             .arg(theme::textDim().name(),
-                                  QStringLiteral("Not committed").leftJustified(22));
-            } else {
-                gutter = QStringLiteral("<a href=\"gk://blame/%1\" style=\"color:%2; "
-                                        "text-decoration:none\">%3</a> %4 ")
-                             .arg(QString::fromStdString(blame.commit), theme::accent().name(),
-                                  QString::fromStdString(blame.commit).left(8),
-                                  escaped(QString::fromStdString(blame.author).left(12)));
-            }
-        }
-        html += gutter + renderHighlightedLine(lines.at(i), language, state) + QLatin1Char('\n');
+    DiffPane* pane = splitView() ? m_textLeft : m_text;
+    const int top = pane->verticalScrollBar()->value();
+    if (offset < 0 && m_expanded.contains(gap)) {
+        m_expanded.remove(gap);
+    } else {
+        m_expanded.insert(gap, std::max(offset, 0));
     }
-    if (m_wrap) {
-        html.replace(QStringLiteral("white-space:pre\""),
-                     QStringLiteral("white-space:pre-wrap\""));
+    m_hunkBlocks.clear();
+    {
+        QScopedValueRollback building(m_rebuilding, true);
+        renderChanges();
+        pane->verticalScrollBar()->setValue(top);
     }
-    html += QStringLiteral("</pre>");
-    return html;
+    emit positionChanged();
 }
 
 void DiffView::gotoChange(int delta) {
-    if (m_hunkHeaders.isEmpty() || m_fileView || m_blame) {
+    if (m_hunkBlocks.isEmpty() || fileView() || blameView()) {
         return;
     }
-    const int count = m_hunkHeaders.size();
+    const int count = m_hunkBlocks.size();
     if (m_currentHunk < 0) {
         m_currentHunk = delta > 0 ? 0 : count - 1;
     } else {
         m_currentHunk = (m_currentHunk + delta + count) % count;
     }
-
-    // Found by its own text rather than by a remembered offset: setting HTML makes
-    // the document re-lay out, and offsets counted while building the markup are
-    // not the ones the document ends up with.
-    QTextBrowser* target = m_split ? m_textLeft : m_text;
-    const QString header = m_hunkHeaders.at(m_currentHunk);
-    QTextCursor cursor = target->document()->find(header);
-    if (cursor.isNull()) {
-        return;
-    }
-    QTextCursor end = target->document()->find(m_hunkHeaders.value(m_currentHunk + 1));
-    cursor.setPosition(cursor.selectionStart());
-    cursor.setPosition(end.isNull() ? target->document()->characterCount() - 1
-                                    : end.selectionStart(),
-                       QTextCursor::KeepAnchor);
-    target->setTextCursor(cursor);
-    target->ensureCursorVisible();
+    auto* pane = splitView() ? m_textLeft : m_text;
+    const auto block = pane->document()->findBlockByNumber(m_hunkBlocks.at(m_currentHunk));
+    pane->setTextCursor(QTextCursor(block));
+    auto* bar = pane->verticalScrollBar();
+    bar->setValue(bar->value() + pane->cursorRect().top() - theme::rowHeight());
 }
 
-QPair<int, int> DiffView::hunkAt(const QPoint& pos) const {
-    return hunkAtPane(m_text, m_lineMap, pos);
-}
-
-QPair<int, int> DiffView::hunkAtPane(QTextBrowser* pane, const QVector<QPair<int, int>>& map,
-                                    const QPoint& pos) const {
-    if (!pane) {
-        return {-1, -1};
-    }
-    const int block = pane->cursorForPosition(pos).blockNumber();
-    if (block < 0 || block >= map.size()) {
-        return {-1, -1};
-    }
-    return map.at(block);
-}
-
-void DiffView::showHunkMenu(QTextBrowser* pane, const QVector<QPair<int, int>>& map,
-                            const QPoint& pos) {
-    if (m_document.staging == Staging::None || map.isEmpty()) {
+void DiffView::showHunkMenu(DiffPane* pane, const QPoint& pos) {
+    if (loading()) {
         return;
     }
-    const QPair<int, int> where = hunkAtPane(pane, map, pos);
-    const int hunkIndex = where.first;
-    const int lineIndex = where.second;
-    if (hunkIndex < 0) {
-        return;
-    }
-    const bool toIndex = m_document.staging == Staging::Stage;
+    const auto row = pane->rows().value(pane->cursorForPosition(pos).blockNumber());
     QMenu menu(this);
-    QAction* hunkAction =
-        menu.addAction(toIndex ? QStringLiteral("Stage hunk") : QStringLiteral("Unstage hunk"));
-    connect(hunkAction, &QAction::triggered, this,
-            [this, hunkIndex] { emitStaging(hunkIndex, {}); });
-    if (toIndex && m_document.offerDiscard) {
-        QAction* discardHunk = menu.addAction(QStringLiteral("Discard hunk"));
-        connect(discardHunk, &QAction::triggered, this,
-                [this, hunkIndex] { emitDiscard(hunkIndex, {}); });
-    }
-
-    if (lineIndex >= 0 && static_cast<std::size_t>(hunkIndex) < m_document.diff.hunks.size()) {
-        const DiffHunk& hunk = m_document.diff.hunks[static_cast<std::size_t>(hunkIndex)];
-        if (static_cast<std::size_t>(lineIndex) < hunk.lines.size() &&
-            hunk.lines[static_cast<std::size_t>(lineIndex)].kind != DiffLineKind::Context) {
-            QAction* lineAction = menu.addAction(
-                toIndex ? QStringLiteral("Stage line") : QStringLiteral("Unstage line"));
-            connect(lineAction, &QAction::triggered, this, [this, hunkIndex, lineIndex] {
-                emitStaging(hunkIndex, {lineIndex});
-            });
-            if (toIndex && m_document.offerDiscard) {
-                QAction* discardLine = menu.addAction(QStringLiteral("Discard line"));
-                connect(discardLine, &QAction::triggered, this, [this, hunkIndex, lineIndex] {
-                    emitDiscard(hunkIndex, {lineIndex});
-                });
+    if (m_document.staging != Staging::None && row.hunk >= 0 && row.type != DiffPane::Row::Gap) {
+        const bool stage = m_document.staging == Staging::Stage;
+        const auto addActions = [&](const QString& unit, const QVector<int>& lines) {
+            menu.addAction(stage ? QStringLiteral("Stage %1").arg(unit) : QStringLiteral("Unstage %1").arg(unit),
+                           this, [this, row, lines] { emitStaging(row.hunk, lines); });
+            if (stage && m_document.offerDiscard) {
+                menu.addAction(QStringLiteral("Discard %1").arg(unit), this,
+                               [this, row, lines] { emitDiscard(row.hunk, lines); });
             }
+        };
+        addActions(QStringLiteral("hunk"), {});
+        if (row.line >= 0 && row.kind != DiffLineKind::Context) {
+            addActions(QStringLiteral("line"), {row.line});
         }
+        menu.addSeparator();
     }
-    menu.exec(pane->mapToGlobal(pos));
+    auto* copy = menu.addAction(QStringLiteral("Copy"), pane, &QTextEdit::copy);
+    copy->setEnabled(pane->textCursor().hasSelection());
+    menu.addAction(QStringLiteral("Select All"), pane, &QTextEdit::selectAll);
+    connect(pane->document(), &QTextDocument::contentsChanged, &menu, &QMenu::close);
+    menu.exec(pane->viewport()->mapToGlobal(pos));
 }
 
-void DiffView::syncScrollFrom(QTextBrowser* source) {
-    if (m_syncingScroll || !m_split) {
+void DiffView::alignSplitRows() {
+    if (!splitView()) {
         return;
     }
-    QTextBrowser* other = source == m_textLeft ? m_textRight : m_textLeft;
+    // A horizontal bar on one side alone offsets the last rows at the end of the scroll.
+    const bool overflow = m_textLeft->horizontalScrollBar()->maximum() > 0 ||
+                          m_textRight->horizontalScrollBar()->maximum() > 0;
+    for (auto* pane : {m_textLeft, m_textRight}) {
+        pane->setHorizontalScrollBarPolicy(overflow ? Qt::ScrollBarAlwaysOn : Qt::ScrollBarAsNeeded);
+    }
+    if (!m_wrap || m_hunkBlocks.isEmpty()) {
+        return;
+    }
+    // Measure both layouts before adding space below the shorter side of each pair.
+    auto* left = m_textLeft->document();
+    auto* right = m_textRight->document();
+    left->documentLayout()->documentSize();
+    right->documentLayout()->documentSize();
+    QTextCursor a(left), b(right);
+    a.beginEditBlock();
+    b.beginEditBlock();
+    const auto pad = [](QTextCursor& cursor, const QTextBlock& block, qreal space) {
+        auto format = block.blockFormat();
+        if (format.bottomMargin() != space) {
+            format.setBottomMargin(space);
+            cursor.setPosition(block.position());
+            cursor.setBlockFormat(format);
+        }
+    };
+    for (auto l = left->lastBlock(), r = right->lastBlock(); l.isValid() && r.isValid();
+         l = l.previous(), r = r.previous()) {
+        const qreal delta = l.layout()->boundingRect().height() - r.layout()->boundingRect().height();
+        pad(a, l, std::max(-delta, 0.0));
+        pad(b, r, std::max(delta, 0.0));
+    }
+    a.endEditBlock();
+    b.endEditBlock();
+    syncScrollFrom(m_textLeft);
+}
+
+void DiffView::syncScrollFrom(DiffPane* source) {
+    if (m_syncingScroll || !splitView()) {
+        return;
+    }
+    DiffPane* other = source == m_textLeft ? m_textRight : m_textLeft;
     m_syncingScroll = true;
     other->verticalScrollBar()->setValue(source->verticalScrollBar()->value());
     m_syncingScroll = false;
@@ -1056,25 +759,11 @@ void DiffView::syncScrollFrom(QTextBrowser* source) {
 
 void DiffView::updateMinimap() {
     QVector<bool> marks;
-    // Only a unified/split diff has per-line changes to mark; a file or a blame view
-    // has none, and the minimap hides rather than show an empty bar.
-    const bool isDiff = !m_fileView && !m_blame && !m_lineMap.isEmpty();
-    if (isDiff) {
-        marks.reserve(m_lineMap.size());
-        for (const QPair<int, int>& entry : m_lineMap) {
-            const int hunkIndex = entry.first;
-            const int lineIndex = entry.second;
-            bool changed = false;
-            if (hunkIndex >= 0 &&
-                static_cast<std::size_t>(hunkIndex) < m_document.diff.hunks.size() &&
-                lineIndex >= 0) {
-                const DiffHunk& hunk = m_document.diff.hunks[static_cast<std::size_t>(hunkIndex)];
-                if (static_cast<std::size_t>(lineIndex) < hunk.lines.size()) {
-                    changed = hunk.lines[static_cast<std::size_t>(lineIndex)].kind !=
-                              DiffLineKind::Context;
-                }
-            }
-            marks.push_back(changed);
+    if (!blameView() && !fileView() && !m_hunkBlocks.isEmpty()) {
+        const auto& rows = (splitView() ? m_textLeft : m_text)->rows();
+        marks.reserve(rows.size());
+        for (const auto& row : rows) {
+            marks.push_back(row.kind != DiffLineKind::Context || row.type == DiffPane::Row::Filler);
         }
     }
     m_minimap->setMarks(marks);
@@ -1083,7 +772,7 @@ void DiffView::updateMinimap() {
 }
 
 void DiffView::updateMinimapViewport() {
-    QTextBrowser* active = m_split ? m_textLeft : m_text;
+    DiffPane* active = splitView() ? m_textLeft : m_text;
     const QScrollBar* bar = active->verticalScrollBar();
     const int total = bar->maximum() + bar->pageStep();
     if (total <= 0) {
@@ -1095,7 +784,7 @@ void DiffView::updateMinimapViewport() {
 }
 
 void DiffView::emitStaging(int hunkIndex, const QVector<int>& lines) {
-    if (m_document.staging == Staging::None || m_document.path.isEmpty()) {
+    if (loading() || m_document.staging == Staging::None || m_document.path.isEmpty()) {
         return;
     }
     if (hunkIndex < 0 || static_cast<std::size_t>(hunkIndex) >= m_document.diff.hunks.size()) {
@@ -1106,7 +795,7 @@ void DiffView::emitStaging(int hunkIndex, const QVector<int>& lines) {
 }
 
 void DiffView::emitDiscard(int hunkIndex, const QVector<int>& lines) {
-    if (!m_document.offerDiscard || m_document.path.isEmpty()) {
+    if (loading() || !m_document.offerDiscard || m_document.path.isEmpty()) {
         return;
     }
     if (hunkIndex < 0 || static_cast<std::size_t>(hunkIndex) >= m_document.diff.hunks.size()) {

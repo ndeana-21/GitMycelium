@@ -13,6 +13,7 @@
 
 #include <QElapsedTimer>
 #include <QScopeGuard>
+#include <QTemporaryFile>
 #include <QThreadPool>
 
 #include <algorithm>
@@ -396,12 +397,25 @@ bool RepoSession::restoreFile(const QString& revision, const QString& path, bool
     });
 }
 
-std::vector<BlameLine> RepoSession::blame(const QString& path, const QString& revision) const {
+std::vector<BlameLine> RepoSession::blame(const QString& path, const QString& revision,
+                                         bool staged, int lineLimit) const {
     if (!isOpen()) {
         return {};
     }
     try {
-        return Repository::blame(paths().workDir, path.toStdString(), revision.toStdString());
+        if (staged) {
+            // Git otherwise attributes the working copy, whose line numbers may already differ.
+            const auto bytes = indexFileContent(path);
+            QTemporaryFile contents;
+            if (!contents.open() || contents.write(bytes.data(), bytes.size()) != qint64(bytes.size()) ||
+                !contents.flush()) {
+                throw GitError(contents.errorString().toStdString());
+            }
+            contents.close();
+            return Repository::blame(paths().workDir, path.toStdString(), {},
+                                     contents.fileName().toStdString(), lineLimit);
+        }
+        return Repository::blame(paths().workDir, path.toStdString(), revision.toStdString(), {}, lineLimit);
     } catch (const std::exception& e) {
         emit const_cast<RepoSession*>(this)->readFailed(QString::fromUtf8(e.what()));
         return {};
@@ -499,7 +513,7 @@ std::string RepoSession::indexFileContent(const QString& path) const {
 
 bool RepoSession::applyHunkSelection(const QString& path, int hunkIndex,
                                      const QVector<int>& lineIndices, HunkApply what,
-                                     const HunkAnchor& expect, QString* errorOut) {
+                                     const DiffHunk& expect, QString* errorOut) {
     return guarded(&m_mutex, &m_snapshotEpoch, m_repo, errorOut, [&](Repository& repo) {
         const std::string target = path.toStdString();
         // Re-derive the diff instead of trusting the one the reader saw: the file
@@ -511,8 +525,7 @@ bool RepoSession::applyHunkSelection(const QString& path, int hunkIndex,
             throw GitError("the file's changes moved; reload the diff");
         }
         const DiffHunk& hunk = diff.hunks[static_cast<std::size_t>(hunkIndex)];
-        if (hunk.oldStart != expect.oldStart || hunk.oldLines != expect.oldLines ||
-            hunk.newStart != expect.newStart || hunk.newLines != expect.newLines) {
+        if (hunk != expect) {
             throw GitError("the file's changes moved; reload the diff");
         }
         StageSelection selection;
@@ -2140,17 +2153,10 @@ bool RepoSession::commitSigningEnabled() const {
     return m_repo ? configBool(*m_repo, "commit.gpgsign") : false;
 }
 
-CommitSignature RepoSession::commitSignature(const QString& revision) const {
-    QMutexLocker lock(&m_mutex);
-    if (!m_repo) {
-        return {};
-    }
-    try {
-        return m_repo->commitSignature(revision.toStdString());
-    } catch (const std::exception&) {
-        // An unreadable revision is not a signature; the panel shows nothing.
-        return {};
-    }
+CommitMetadata RepoSession::commitMetadata(const QString& revision) const {
+    return readOr(CommitMetadata{}, [&](Repository& repo) {
+        return repo.commitMetadata(revision.toStdString());
+    });
 }
 
 bool RepoSession::ignorePath(const QString& pattern, bool globalExclude, QString* errorOut) {

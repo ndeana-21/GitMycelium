@@ -2,6 +2,7 @@
 
 #include "core/unified_diff.h"
 #include "repo/repo_session.h"
+#include "theme/icons.h"
 #include "theme/theme.h"
 #include "ui/diff_view.h"
 #include "ui/elided_label.h"
@@ -13,6 +14,8 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPainter>
+#include <QScrollBar>
+#include <QSet>
 #include <QShortcut>
 #include <QSplitter>
 #include <QStackedWidget>
@@ -34,11 +37,69 @@ namespace {
 constexpr int kPathRole = Qt::UserRole + 1;
 constexpr int kDirectoryRole = Qt::UserRole + 2;
 constexpr int kLoadedRole = Qt::UserRole + 3;
+constexpr int kSubmoduleRole = Qt::UserRole + 4;
 /// Past this the viewer shows the start of the file: a text widget holding hundreds
 /// of megabytes is not a way to read anything, and the start is not editable.
 constexpr std::size_t kShownBytes = 4 * 1024 * 1024;
 /// Colouring every line of a larger file at once stalls the window.
 constexpr qsizetype kHighlightedBytes = 1024 * 1024;
+
+QIcon fileIcon(const QString& path) {
+    const QString suffix = path.section('.', -1).toLower();
+    const int size = theme::iconSize();
+    static const QSet<QString> images{"png", "jpg", "jpeg", "webp", "svg", "avif", "gif", "ico", "bmp"};
+    static const QSet<QString> archives{"zip", "gz", "xz", "tar", "7z", "rar", "bz2", "zst"};
+    if (images.contains(suffix)) {
+        return icon(Icon::Image, theme::syntaxKeyword(), size);
+    }
+    if (archives.contains(suffix)) {
+        return icon(Icon::Stash, theme::warning(), size);
+    }
+    switch (languageForPath(path)) {
+    case Language::Markdown: return icon(Icon::Markdown, theme::accentAlt(), size);
+    case Language::Json: return icon(Icon::Braces, theme::syntaxType(), size);
+    case Language::Sql: return icon(Icon::Database, theme::accentAlt(), size);
+    case Language::Shell: return icon(Icon::Terminal, theme::success(), size);
+    case Language::Cmake:
+    case Language::Yaml:
+    case Language::Toml: return icon(Icon::Gear, theme::syntaxDirective(), size);
+    case Language::Python: return icon(Icon::FileCode, theme::warning(), size);
+    case Language::Cpp:
+    case Language::TypeScript: return icon(Icon::FileCode, theme::accentAlt(), size);
+    case Language::C:
+    case Language::Go: return icon(Icon::FileCode, theme::syntaxDirective(), size);
+    case Language::CSharp: return icon(Icon::FileCode, theme::syntaxKeyword(), size);
+    case Language::JavaScript: return icon(Icon::FileCode, theme::modified(), size);
+    case Language::Java:
+    case Language::Rust:
+    case Language::Xml: return icon(Icon::FileCode, theme::accent(), size);
+    case Language::Diff: return icon(Icon::FileModified, theme::modified(), size);
+    case Language::None: break;
+    }
+    if (suffix == "txt" || suffix == "log" || suffix == "rst" || suffix == "csv") {
+        return icon(Icon::Text, theme::textDim(), size);
+    }
+    return icon(Icon::File, theme::textDim(), size);
+}
+
+// Ask for icons only on the rows the tree paints, using the current theme.
+class FileItem : public QStandardItem {
+public:
+    using QStandardItem::QStandardItem;
+
+    QVariant data(int role) const override {
+        if (role != Qt::DecorationRole) {
+            return QStandardItem::data(role);
+        }
+        if (data(kDirectoryRole).toBool()) {
+            return gk::icon(Icon::Folder, theme::accent(), theme::iconSize());
+        }
+        if (data(kSubmoduleRole).toBool()) {
+            return gk::icon(Icon::Submodule, theme::accentAlt(), theme::iconSize());
+        }
+        return fileIcon(text());
+    }
+};
 
 class LineNumbers : public QWidget {
 public:
@@ -134,7 +195,6 @@ protected:
 CodeView::CodeView(QWidget* parent) : QPlainTextEdit(parent) {
     setReadOnly(true);
     setLineWrapMode(QPlainTextEdit::NoWrap);
-    setFont(theme::monoFont());
     m_numbers = new LineNumbers(this);
     m_highlighter = new CodeHighlighter(document());
     connect(this, &QPlainTextEdit::blockCountChanged, this,
@@ -146,7 +206,14 @@ CodeView::CodeView(QWidget* parent) : QPlainTextEdit(parent) {
             m_numbers->update(0, rect.y(), m_numbers->width(), rect.height());
         }
     });
+    refreshTheme();
+}
+
+void CodeView::refreshTheme() {
+    setFont(theme::monoFont());
+    setTabStopDistance(4 * QFontMetricsF(font()).horizontalAdvance(QLatin1Char(' ')));
     setViewportMargins(lineNumberWidth(), 0, 0, 0);
+    m_numbers->update();
 }
 
 void CodeView::setHighlighting(const QString& path, qsizetype size) {
@@ -198,6 +265,8 @@ FileBrowser::FileBrowser(QWidget* parent) : QWidget(parent) {
 
     auto* split = new QSplitter(Qt::Horizontal, this);
     m_tree = new QTreeView(split);
+    m_tree->setObjectName(QStringLiteral("filesTree"));
+    m_tree->setIconSize(QSize(theme::iconSize(), theme::iconSize()));
     m_model = new QStandardItemModel(this);
     m_tree->setModel(m_model);
     m_tree->setHeaderHidden(true);
@@ -234,8 +303,8 @@ FileBrowser::FileBrowser(QWidget* parent) : QWidget(parent) {
     m_viewerStack->addWidget(contentPane);
 
     m_changes = new DiffView(m_viewerStack);
-    connect(m_changes, &DiffView::closeRequested, this,
-            [this] { m_viewerStack->setCurrentIndex(0); });
+    connect(m_changes, &DiffView::closeRequested, this, &FileBrowser::returnToContent);
+    connect(m_changes, &DiffView::modeChanged, this, &FileBrowser::locationChanged);
     connect(m_changes, &DiffView::commitActivated, this, &FileBrowser::commitActivated);
     connect(m_changes, &DiffView::contentRequested, this, [this] {
         if (m_changes->loading()) {
@@ -249,14 +318,16 @@ FileBrowser::FileBrowser(QWidget* parent) : QWidget(parent) {
             }
         }
     });
-    connect(m_changes, &DiffView::blameRequested, this, [this](const QString& path) {
+    connect(m_changes, &DiffView::blameRequested, this, [this](const QString& path, int limit) {
         if (!m_session || m_changes->loading() || path.isEmpty()) {
             return;
         }
         const QString revision = m_changes->document().contentLabel;
         track(true);
         m_session->readAsync<std::vector<BlameLine>>(
-            this, [path, revision](RepoSession& session) { return session.blame(path, revision); },
+            this, [path, revision, limit](RepoSession& session) {
+                return session.blame(path, revision, false, limit);
+            },
             [this, generation = m_generation, entry = m_historyEntry](std::vector<BlameLine> lines) {
                 track(false);
                 if (generation == m_generation && entry == m_historyEntry && m_changes->blameView()) {
@@ -309,6 +380,13 @@ FileBrowser::FileBrowser(QWidget* parent) : QWidget(parent) {
     setContent(QStringLiteral("Choose a file"), QString(), false);
 }
 
+void FileBrowser::refreshTheme() {
+    m_tree->setIconSize(QSize(theme::iconSize(), theme::iconSize()));
+    m_tree->viewport()->update();
+    m_viewer->refreshTheme();
+    m_changes->refreshTheme();
+}
+
 void FileBrowser::track(bool started) {
     m_pending += started ? 1 : -1;
 }
@@ -321,12 +399,84 @@ void FileBrowser::setSession(RepoSession* session) {
     m_revision.clear();
     m_workingTree = false;
     ++m_generation;
-    m_historyReader.reset();
     m_model->clear();
+    clearFile();
+}
+
+void FileBrowser::clearFile() {
+    m_historyReader.reset();
+    ++m_contentRequest;
     m_history->clear();
+    m_historyTitle->setFullText({});
     m_entries.clear();
     m_openPath.clear();
+    m_revealPath.clear();
+    m_tree->selectionModel()->clear();
+    m_first = m_last = 0;
+    returnToContent();
     setContent(QStringLiteral("Choose a file"), QString(), false);
+}
+
+FileBrowser::Location FileBrowser::location() const {
+    return {m_revision, m_revisionLabel, m_openPath, m_change, m_first, m_last};
+}
+
+bool FileBrowser::restore(const Location& target, int scroll) {
+    const bool treeChanged = target.revision != m_revision || target.revision.isEmpty() != m_workingTree;
+    if (treeChanged || target.path != m_openPath) {
+        if (!confirmLeave()) {
+            return false;
+        }
+        clearFile();
+        if (treeChanged) {
+            if (target.revision.isEmpty()) {
+                setWorkingTree(target.label);
+            } else {
+                setRevision(target.revision, target.label);
+            }
+        }
+        if (!target.path.isEmpty()) {
+            openFile(target.path);
+        }
+    }
+    if (target.first != m_first || target.last != m_last) {
+        if (target.first) {
+            showLineHistory(target.first, target.last);
+        } else {
+            showFileHistory();
+        }
+    }
+    if (target.change.isEmpty()) {
+        returnToContent();
+        m_scrollAfterLoad = scroll;
+        m_viewer->verticalScrollBar()->setValue(scroll);
+    } else if (target.change != m_change) {
+        m_restoreChange = target.change;
+        restoreHistoryEntry();
+    }
+    return true;
+}
+
+void FileBrowser::restoreHistoryEntry(int start) {
+    if (m_restoreChange.isEmpty()) {
+        return;
+    }
+    for (int i = start; i < m_history->topLevelItemCount(); ++i) {
+        if (QString::fromStdString(m_entries[i].id) == m_restoreChange) {
+            m_history->setCurrentItem(m_history->topLevelItem(i));
+            showHistoryEntry(i);
+            return;
+        }
+    }
+}
+
+void FileBrowser::returnToContent() {
+    ++m_historyEntry;
+    m_restoreChange.clear();
+    m_change.clear();
+    m_history->clearSelection();
+    m_viewerStack->setCurrentIndex(0);
+    emit locationChanged();
 }
 
 void FileBrowser::setRevision(const QString& revision, const QString& label) {
@@ -467,11 +617,12 @@ void FileBrowser::fillDirectory(QStandardItem* parent, const QString& directory,
     for (const TreeEntry& entry : entries) {
         const QString name = QString::fromStdString(entry.name);
         auto* item =
-            new QStandardItem(name + (entry.directory ? QStringLiteral("/") : QString()));
+            new FileItem(name + (entry.directory ? QStringLiteral("/") : QString()));
         item->setData(directory.isEmpty() ? name : directory + QLatin1Char('/') + name,
                       kPathRole);
         item->setData(entry.directory, kDirectoryRole);
         if (entry.submodule) {
+            item->setData(true, kSubmoduleRole);
             item->setForeground(theme::textDim());
             item->setToolTip(QStringLiteral("Submodule"));
         }
@@ -552,10 +703,17 @@ void FileBrowser::openFile(const QString& path) {
     if (!m_session || path.isEmpty()) {
         return;
     }
-    if (path != m_openPath && !confirmLeave()) {
+    if (path == m_openPath && modified()) {
+        returnToContent();
+        return;
+    }
+    if (!confirmLeave()) {
+        m_revealPath = m_openPath;
+        revealOpenFile();
         return;
     }
     m_openPath = path;
+    m_first = m_last = 0;
     m_revealPath = path;
     revealOpenFile();
     showFileContent();
@@ -563,11 +721,14 @@ void FileBrowser::openFile(const QString& path) {
 }
 
 void FileBrowser::showFileContent() {
-    m_viewerStack->setCurrentIndex(0);
-    if (!m_session || m_openPath.isEmpty()) {
+    if (showingChanges()) {
+        returnToContent();
+    }
+    if (!m_session || m_openPath.isEmpty() || modified()) {
         return;
     }
-    const quint64 generation = m_generation;
+    const quint64 request = ++m_contentRequest;
+    m_scrollAfterLoad = 0;
     const QString revision = m_revision;
     const bool workingTree = m_workingTree;
     const QString path = m_openPath;
@@ -589,15 +750,16 @@ void FileBrowser::showFileContent() {
             }
             return loadedFile(bytes, workingTree);
         },
-        [this, generation, path, title](LoadedFile file) {
+        [this, request, path, title](LoadedFile file) {
             track(false);
-            if (generation != m_generation || path != m_openPath) {
+            if (request != m_contentRequest) {
                 return;
             }
             m_crlf = file.crlf;
             m_viewer->setHighlighting(path, file.size);
             setContent(file.editable ? title : title + QStringLiteral(" · read-only"), file.text,
                        file.editable);
+            m_viewer->verticalScrollBar()->setValue(m_scrollAfterLoad);
         });
 }
 
@@ -656,11 +818,12 @@ void FileBrowser::showFileHistory() {
     if (!m_session || m_openPath.isEmpty()) {
         return;
     }
+    m_first = m_last = 0;
+    returnToContent();
     const QString title = QStringLiteral("History of %1").arg(m_openPath);
     m_historyTitle->setFullText(title + QStringLiteral(" — reading…"));
     m_entries.clear();
     m_history->clear();
-    ++m_historyEntry;
     m_historyReader = std::make_unique<QObject>();
     m_session->requestFileHistory(m_historyReader.get(), m_openPath, m_revision,
         [this, title](std::vector<FileHistoryEntry> entries, bool done) {
@@ -676,6 +839,11 @@ void FileBrowser::showLineHistory(int first, int last) {
         return;
     }
     m_historyReader = std::make_unique<QObject>();
+    m_first = first;
+    m_last = last;
+    m_entries.clear();
+    m_history->clear();
+    returnToContent();
     // The working tree's lines are asked of HEAD: `git log -L` reads committed text.
     const QString revision = m_workingTree ? QStringLiteral("HEAD") : m_revision;
     const QString path = m_openPath;
@@ -695,8 +863,6 @@ void FileBrowser::showLineHistory(int first, int last) {
         },
         [this, title, reader = QPointer<QObject>(m_historyReader.get())](std::vector<FileHistoryEntry> entries) {
             if (reader) {
-                m_entries.clear();
-                m_history->clear();
                 appendHistory(std::move(entries), title, true);
                 m_historyReader.reset();
             }
@@ -704,6 +870,7 @@ void FileBrowser::showLineHistory(int first, int last) {
 }
 
 void FileBrowser::appendHistory(std::vector<FileHistoryEntry> entries, const QString& title, bool done) {
+    const int first = m_history->topLevelItemCount();
     for (auto& entry : entries) {
         auto* item = new QTreeWidgetItem(m_history);
         item->setText(0, QString::fromStdString(entry.id).left(8));
@@ -713,6 +880,10 @@ void FileBrowser::appendHistory(std::vector<FileHistoryEntry> entries, const QSt
         item->setToolTip(1, QString::fromStdString(entry.summary));
         item->setFont(0, theme::monoFont());
         m_entries.push_back(std::move(entry));
+    }
+    restoreHistoryEntry(first);
+    if (done) {
+        m_restoreChange.clear();
     }
     if (done || m_entries.size() == entries.size()) {
         m_history->resizeColumnToContents(0);
@@ -729,29 +900,35 @@ void FileBrowser::showHistoryEntry(int row) {
     const FileHistoryEntry entry = m_entries[static_cast<std::size_t>(row)];
     const quint64 generation = m_generation;
     const QString path = m_openPath;
-    m_viewerStack->setCurrentIndex(1);
+    m_restoreChange.clear();
+    m_change = QString::fromStdString(entry.id);
     m_changes->setLoading(true);
+    m_viewerStack->setCurrentIndex(1);
+    emit locationChanged();
     track(true);
     m_session->readAsync<DiffView::Document>(
         this,
         [entry, loadBinary = m_changes->fileView() || m_changes->blameView()](RepoSession& session) {
             const QString commit = QString::fromStdString(entry.id);
-            const QString atPath = QString::fromStdString(entry.path);
             DiffView::Document document;
-            document.path = atPath;
+            document.path = QString::fromStdString(entry.path);
             if (!entry.patch.empty()) {
-                // A line range's history carries its own change, to those lines only.
-                const std::vector<FileDiff> parsed = parseUnifiedDiff(entry.patch);
+                // A line range's patch also knows the file's name before a rename.
+                auto parsed = parseUnifiedDiff(entry.patch);
                 if (!parsed.empty()) {
-                    document.diff = parsed.front();
+                    document.diff = std::move(parsed.front());
+                    if (!document.diff.newPath.empty()) {
+                        document.path = QString::fromStdString(document.diff.newPath);
+                    }
                 }
             } else {
-                document.diff = session.commitFileDiff(commit, atPath);
+                document.diff = session.commitFileDiff(commit, document.path);
             }
             document.contentLabel = commit;
             document.contentDeferred = document.diff.binary && !loadBinary;
             if (!document.contentDeferred) {
-                document.hasRevision = session.fileAtRevision(commit, atPath, &document.revisionContent, nullptr);
+                document.hasRevision = session.fileAtRevision(commit, document.path,
+                                                              &document.revisionContent, nullptr);
             }
             return document;
         },

@@ -98,7 +98,7 @@ public:
     FileDiff workdirFileDiffAgainst(const Oid& revision, const std::string& path) const;
 
     static std::vector<BlameLine> blame(const std::string& workDir, const std::string& path,
-                                        const Oid& revision);
+                                        const Oid& revision, const std::string& contentsFile, int lineLimit);
 
     /// The commits that touched `path`, newest first, following renames
     /// (`git log --follow`); libgit2's revwalk has no equivalent.
@@ -363,10 +363,10 @@ public:
     /// `guarded`: the operation log restores refs and would have nothing to put back.
     void setConfigValue(const std::string& key, const std::string& value);
 
-    /// What git says about a revision's signature, through `git log --format=%G?`.
+    /// The unfiltered commit and the signature verdict, in one git log call.
     /// Reading this runs the signature check, so it is asked for one commit at a
     /// time and never while listing history.
-    CommitSignature commitSignature(const std::string& revision) const;
+    CommitMetadata commitMetadata(const std::string& revision) const;
 
     void checkoutCommit(const Oid& commitId);
 

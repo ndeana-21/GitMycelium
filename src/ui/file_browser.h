@@ -33,6 +33,7 @@ class CodeView : public QPlainTextEdit {
 
 public:
     explicit CodeView(QWidget* parent = nullptr);
+    void refreshTheme();
 
     /// Picks the colours by the path's language; past a megabyte the text stays plain.
     void setHighlighting(const QString& path, qsizetype size);
@@ -62,6 +63,7 @@ public:
     explicit FileBrowser(QWidget* parent = nullptr);
 
     void setSession(RepoSession* session);
+    void refreshTheme();
     /// The commit whose tree is shown; `label` names it for the reader.
     void setRevision(const QString& revision, const QString& label);
     /// The files on disk, editable. Read again on every call, unless the open file has
@@ -71,6 +73,18 @@ public:
     QString revision() const { return m_revision; }
     /// Headless: leaving an edited file saves it instead of asking.
     void setHeadless(bool headless) { m_headless = headless; }
+
+    struct Location {
+        QString revision;
+        QString label;
+        QString path;
+        QString change;
+        int first = 0;
+        int last = 0;
+        bool operator==(const Location&) const = default;
+    };
+    Location location() const;
+    bool restore(const Location& target, int scroll);
 
     void openFile(const QString& path);
     QString openPath() const { return m_openPath; }
@@ -86,6 +100,7 @@ public:
     bool save();
     bool editable() const;
     bool modified() const;
+    bool confirmLeave();
 
     /// For headless checks.
     bool busy() const { return m_pending > 0 || m_historyReader; }
@@ -102,9 +117,13 @@ signals:
     /// Double-click on a history entry: show that commit in the graph.
     void commitActivated(QString commitId);
     void fileSaved(QString path);
+    void locationChanged();
 
 private:
     void reload();
+    void clearFile();
+    void returnToContent();
+    void restoreHistoryEntry(int start = 0);
     void loadDirectory(QStandardItem* parent, const QString& directory);
     void fillDirectory(QStandardItem* parent, const QString& directory,
                        const std::vector<TreeEntry>& entries);
@@ -117,8 +136,6 @@ private:
     void showViewerMenu(const QPoint& pos);
     void setContent(const QString& title, const QString& text, bool editable);
     void updateSaveState();
-    /// Asks what to do with unsaved edits before the file goes; false keeps it open.
-    bool confirmLeave();
     void track(bool started);
 
     RepoSession* m_session = nullptr;
@@ -127,9 +144,15 @@ private:
     bool m_workingTree = false;
     bool m_headless = false;
     QString m_openPath;
+    QString m_change;
+    QString m_restoreChange;
+    int m_first = 0;
+    int m_last = 0;
     QString m_revealPath;
     QString m_contentTitle;
     quint64 m_generation = 0;
+    quint64 m_contentRequest = 0;
+    int m_scrollAfterLoad = 0;
     std::unique_ptr<QObject> m_historyReader;
     quint64 m_historyEntry = 0;
     int m_pending = 0;

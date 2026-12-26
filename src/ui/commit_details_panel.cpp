@@ -6,12 +6,14 @@
 #include "theme/icons.h"
 #include "theme/theme.h"
 #include "ui/avatar_store.h"
+#include "ui/elided_label.h"
 #include "ui/grip_splitter.h"
 #include "ui/settings_store.h"
 #include "ui/skeleton.h"
 #include "ui/themed_icons.h"
 #include "ui/working_tree_panel.h"
 
+#include <QAbstractTextDocumentLayout>
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QDateTime>
@@ -26,6 +28,7 @@
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QStackedWidget>
+#include <QTextBrowser>
 #include <QTextCursor>
 #include <QToolButton>
 #include <QTreeView>
@@ -76,7 +79,12 @@ QString formatWhen(const Signature& who) {
     const CommitDateFormat format = commitDateFormatFromKey(
         SettingsStore().stringValue(SettingsStore::globalKey(QStringLiteral("commit-date-format")),
                                     QStringLiteral("iso")));
-    return formatCommitDate(when, format);
+    if (format == CommitDateFormat::Relative) {
+        return formatCommitDate(when, format) + QStringLiteral(" · ") + when.toString(Qt::ISODate);
+    }
+    const QString time = format == CommitDateFormat::Iso ? when.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"))
+                                                          : formatCommitDate(when, format);
+    return time + QLatin1Char(' ') + when.toString(QStringLiteral("ttt"));
 }
 
 QPixmap avatarFor(const Signature& who) {
@@ -204,8 +212,8 @@ void CommitDetailsPanel::buildUi() {
     m_avatar->setFixedSize(avatarSide(), avatarSide());
     connect(&AvatarStore::instance(), &AvatarStore::avatarReady, this, [this](const QString& email) {
         if (!m_workingTree && !m_commitId.isEmpty() &&
-            QString::fromStdString(m_lastAuthor.email).trimmed().toLower() == email) {
-            m_avatar->setPixmap(avatarFor(m_lastAuthor));
+            QString::fromStdString(m_commit.author.email).trimmed().toLower() == email) {
+            m_avatar->setPixmap(avatarFor(m_commit.author));
         }
     });
     authorRow->addWidget(m_avatar, 0, Qt::AlignTop);
@@ -213,25 +221,32 @@ void CommitDetailsPanel::buildUi() {
     auto* who = new QVBoxLayout;
     who->setContentsMargins(0, 0, 0, 0);
     who->setSpacing(1);
-    m_author = new QLabel(bottom);
-    QFont authorFont = m_author->font();
-    authorFont.setBold(true);
-    m_author->setFont(authorFont);
-    m_when = new QLabel(bottom);
-    m_when->setStyleSheet(QStringLiteral("color: %1;").arg(theme::textDim().name()));
-    m_signature = new QLabel(bottom);
-    m_signature->setTextFormat(Qt::RichText);
-    m_signature->setStyleSheet(QStringLiteral("color: %1;").arg(theme::textDim().name()));
-    who->addWidget(m_author);
-    who->addWidget(m_when);
-    who->addWidget(m_signature);
+    m_author = new ElidedLabel(bottom);
+    m_email = new ElidedLabel(bottom);
+    for (auto* label : {m_author, m_email}) {
+        label->setTextFormat(Qt::PlainText);
+        label->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        who->addWidget(label);
+    }
+    m_author->setStyleSheet(QStringLiteral("font-weight: bold"));
+    m_email->setStyleSheet(QStringLiteral("color: %1").arg(theme::textDim().name()));
     authorRow->addLayout(who, 1);
-
-    m_parent = new QLabel(bottom);
-    m_parent->setTextFormat(Qt::RichText);
-    m_parent->setStyleSheet(QStringLiteral("color: %1;").arg(theme::textDim().name()));
-    authorRow->addWidget(m_parent, 0, Qt::AlignTop);
     body->addLayout(authorRow);
+
+    m_metadata = new QTextBrowser(bottom);
+    m_metadata->setObjectName(QStringLiteral("commitMetadata"));
+    m_metadata->setOpenLinks(false);
+    m_metadata->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_metadata->setStyleSheet(QStringLiteral("QTextBrowser { background: transparent; border: none; }"));
+    m_metadata->document()->setDocumentMargin(0);
+    connect(m_metadata->document()->documentLayout(), &QAbstractTextDocumentLayout::documentSizeChanged,
+            this, [this](const QSizeF& size) {
+                m_metadata->setFixedHeight(std::min(qCeil(size.height()), theme::scaledPixels(200)));
+            });
+    connect(m_metadata, &QTextBrowser::anchorClicked, this, [this](const QUrl& link) {
+        emit commitActivated(link.path());
+    });
+    body->addWidget(m_metadata);
 
     m_summary = new QLabel(bottom);
     body->addWidget(m_summary);
@@ -339,9 +354,6 @@ void CommitDetailsPanel::buildUi() {
             m_fileView->setExpanded(index, !m_fileView->isExpanded(index));
         }
     });
-    connect(m_parent, &QLabel::linkActivated, this,
-            [this](const QString& link) { emit commitActivated(link); });
-
     applySort();
 }
 
@@ -405,14 +417,16 @@ void CommitDetailsPanel::wireWorkingTree() {
 }
 
 void CommitDetailsPanel::showCommit(const CommitInfo& commit, const std::vector<ChangedFile>& files,
-                                    bool amendable) {
+                                    bool amendable, const CommitMetadata& metadata, const QString& preferred) {
     m_fileSkeleton->setActive(false);
     m_workingTree = false;
     m_comparing = false;
     m_pages->setCurrentIndex(0);
     m_commitId = QString::fromStdString(commit.id);
     m_amendable = amendable;
-    m_originalMessage = messageText(commit);
+    m_commit = commit;
+    m_info = metadata;
+    m_originalMessage = metadata.tree.empty() ? messageText(commit) : QString::fromStdString(metadata.message);
 
     m_message->setPlainText(m_originalMessage);
     m_message->setReadOnly(!amendable);
@@ -423,17 +437,9 @@ void CommitDetailsPanel::showCommit(const CommitInfo& commit, const std::vector<
     m_amend->setVisible(false);
 
     m_avatar->setPixmap(avatarFor(commit.author));
-    m_lastAuthor = commit.author;
-    m_author->setText(QString::fromStdString(commit.author.name));
-    m_when->setText(QStringLiteral("authored %1").arg(formatWhen(commit.author)));
-
-    if (commit.parents.empty()) {
-        m_parent->clear();
-    } else {
-        const QString shortId = QString::fromStdString(commit.parents.front()).left(7);
-        m_parent->setText(QStringLiteral("parent: <a href=\"%1\">%1</a>")
-                              .arg(shortId.toHtmlEscaped()));
-    }
+    m_author->setFullText(QString::fromStdString(commit.author.name));
+    m_email->setFullText(QString::fromStdString(commit.author.email));
+    refreshMetadata();
 
     m_files->setFiles(files);
     refreshSummary();
@@ -441,7 +447,9 @@ void CommitDetailsPanel::showCommit(const CommitInfo& commit, const std::vector<
 
     // A folder filter from the previous commit would hide this one's files.
     m_files->setFolderFilter(QString());
-    selectFirstFile();
+    if (preferred.isEmpty() || !selectPath(preferred, false)) {
+        selectFirstFile();
+    }
 }
 
 void CommitDetailsPanel::showWorkingTree(const std::vector<FileChange>& changes) {
@@ -450,7 +458,7 @@ void CommitDetailsPanel::showWorkingTree(const std::vector<FileChange>& changes)
     m_workingTree = true;
     m_comparing = false;
     m_commitId.clear();
-    m_signature->setVisible(false);
+    m_metadata->hide();
     m_pages->setCurrentIndex(1);
     m_wip->setChanges(changes);
 }
@@ -476,6 +484,10 @@ void CommitDetailsPanel::clear() {
     m_comparing = false;
     m_originalMessage.clear();
     m_message->clear();
+    m_avatar->clear();
+    m_author->setFullText({});
+    m_email->setFullText({});
+    m_metadata->hide();
     m_files->setFiles({});
     refreshSummary();
 }
@@ -484,16 +496,17 @@ void CommitDetailsPanel::refreshTheme() {
     m_wip->refreshTheme();
     m_avatar->setFixedSize(avatarSide(), avatarSide());
     if (!m_workingTree && !m_commitId.isEmpty()) {
-        m_avatar->setPixmap(avatarFor(m_lastAuthor));
+        m_avatar->setPixmap(avatarFor(m_commit.author));
     }
-    const QString dim = QStringLiteral("color: %1;").arg(theme::textDim().name());
-    m_when->setStyleSheet(dim);
-    m_parent->setStyleSheet(dim);
+    m_email->setStyleSheet(QStringLiteral("color: %1").arg(theme::textDim().name()));
+    if (!m_commitId.isEmpty()) {
+        refreshMetadata();
+    }
 }
 
 void CommitDetailsPanel::showComparison(const QString& base, const QString& target,
                                         const std::vector<ChangedFile>& files,
-                                        const QString& label) {
+                                        const QString& label, const QString& preferred) {
     m_fileSkeleton->setActive(false);
     m_workingTree = false;
     m_comparing = true;
@@ -502,8 +515,7 @@ void CommitDetailsPanel::showComparison(const QString& base, const QString& targ
     m_originalMessage.clear();
 
     m_pages->setCurrentIndex(0);
-    m_signature->clear();
-    m_signature->setVisible(false);
+    m_metadata->hide();
     m_message->clear();
     m_message->setReadOnly(true);
     m_amend->setVisible(false);
@@ -512,15 +524,16 @@ void CommitDetailsPanel::showComparison(const QString& base, const QString& targ
     m_message->setToolTip(QStringLiteral("Comparing %1").arg(heading));
 
     m_avatar->clear();
-    m_author->setText(heading);
-    m_when->clear();
-    m_parent->clear();
+    m_author->setFullText(heading);
+    m_email->setFullText({});
 
     m_files->setFiles(files);
     refreshSummary();
     m_fileView->expandAll();
     m_files->setFolderFilter(QString());
-    selectFirstFile();
+    if (preferred.isEmpty() || !selectPath(preferred, false)) {
+        selectFirstFile();
+    }
 }
 
 QString CommitDetailsPanel::selectedPath() const {
@@ -569,21 +582,69 @@ void CommitDetailsPanel::setSignCommit(bool on) {
     m_wip->setSignCommit(on);
 }
 
-void CommitDetailsPanel::setSignatureInfo(const CommitSignature& signature) {
-    if (!m_signature) {
-        return;
+void CommitDetailsPanel::refreshMetadata() {
+    m_metadata->setFont(theme::monoFont());
+    m_metadata->clear();
+    QTextCursor out(m_metadata->document());
+    out.beginEditBlock();
+    const qreal column = 12 * QFontMetricsF(m_metadata->font()).horizontalAdvance(QLatin1Char(' '));
+    QTextBlockFormat row;
+    row.setLineHeight(130, QTextBlockFormat::ProportionalHeight);
+    row.setLeftMargin(column);
+    row.setTextIndent(-column);
+    out.setBlockFormat(row);
+    QTextCharFormat label;
+    label.setForeground(theme::textDim());
+    const auto field = [&](const QString& name, const QString& text, const QColor& color = theme::text(),
+                           bool link = false) {
+        if (text.isEmpty()) {
+            return;
+        }
+        if (out.position()) {
+            out.insertBlock(row);
+        }
+        out.insertText(name.leftJustified(10) + QStringLiteral("  "), label);
+        QTextCharFormat value;
+        value.setForeground(color);
+        if (link) {
+            value.setAnchor(true);
+            value.setAnchorHref(text);
+        }
+        out.insertText(text, value);
+    };
+    field("Authored", formatWhen(m_commit.author));
+    const QStringList trailers = QString::fromStdString(m_info.trailers).split('\n', Qt::SkipEmptyParts);
+    for (const QString& line : trailers) {
+        const int colon = line.indexOf(':');
+        if (colon > 0) {
+            const QString key = line.left(colon).trimmed();
+            const bool coauthor = key.compare("Co-authored-by", Qt::CaseInsensitive) == 0;
+            field(coauthor ? QStringLiteral("Co-author") : key, line.mid(colon + 1).trimmed());
+        }
     }
+    const auto& committer = m_commit.committer;
+    if (!committer.name.empty() || !committer.email.empty()) {
+        field("Committer", QStringLiteral("%1 <%2>").arg(QString::fromStdString(committer.name),
+                                                        QString::fromStdString(committer.email)));
+        field("Committed", formatWhen(committer));
+    }
+    field("Commit", m_commitId);
+    for (const auto& parent : m_info.tree.empty() ? m_commit.parents : m_info.parents) {
+        field("Parent", QString::fromStdString(parent), theme::accent(), true);
+    }
+    field("Tree", QString::fromStdString(m_info.tree));
+    field("Encoding", QString::fromStdString(m_info.encoding));
+    const auto& signature = m_info.signature;
     const QString status = QString::fromStdString(signature.status);
-    const QString signer = QString::fromStdString(signature.signer);
-    if (status.isEmpty() || status.startsWith(QLatin1Char('N'))) {
-        m_signature->setText(QStringLiteral("Unsigned"));
-        m_signature->setStyleSheet(QStringLiteral("color: %1;").arg(theme::textDim().name()));
-        m_signature->setVisible(true);
-        return;
-    }
     QString verdict;
     QColor colour = theme::text();
-    switch (status.at(0).toLatin1()) {
+    switch (status.isEmpty() ? 0 : status.at(0).toLatin1()) {
+    case 0:
+        break;
+    case 'N':
+        verdict = QStringLiteral("Unsigned");
+        colour = theme::textDim();
+        break;
     case 'G':
         verdict = QStringLiteral("good signature");
         colour = theme::success();
@@ -616,11 +677,12 @@ void CommitDetailsPanel::setSignatureInfo(const CommitSignature& signature) {
         verdict = QStringLiteral("signed");
         break;
     }
-    m_signature->setText(signer.isEmpty()
-                             ? QStringLiteral("Signed · %1").arg(verdict)
-                             : QStringLiteral("Signed by %1 · %2").arg(signer, verdict));
-    m_signature->setStyleSheet(QStringLiteral("color: %1;").arg(colour.name()));
-    m_signature->setVisible(true);
+    field("Signature", verdict, colour);
+    field("Signer", QString::fromStdString(signature.signer));
+    field("Key", QString::fromStdString(signature.key));
+    out.endEditBlock();
+    m_metadata->moveCursor(QTextCursor::Start);
+    m_metadata->show();
 }
 
 void CommitDetailsPanel::setCommitMessage(const QString& message) {

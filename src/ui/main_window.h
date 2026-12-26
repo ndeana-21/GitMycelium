@@ -8,6 +8,7 @@
 #include "ui/commit_details_panel.h"
 #include "ui/command_palette.h"
 #include "ui/diff_view.h"
+#include "ui/file_browser.h"
 #include "ui/graph_columns.h"
 #include "ui/notification_log.h"
 #include "ui/profiles.h"
@@ -61,7 +62,6 @@ class CommitGraphView;
 class ConflictView;
 class RefModel;
 class RefTreeView;
-class FileBrowser;
 class RepoSession;
 class RepoWatcher;
 class StartPage;
@@ -74,7 +74,7 @@ enum class RefDropAction { MergeInto, RebaseOnto, Checkout };
 struct CommitDetails {
     std::vector<ChangedFile> files;
     bool amendable = false;
-    CommitSignature signature;
+    CommitMetadata metadata;
 };
 
 class MainWindow : public QMainWindow {
@@ -371,6 +371,7 @@ protected:
     /// The repository can be changed from outside — a commit in a terminal, a fetch
     /// from a script — and coming back into focus is the moment to look.
     bool event(QEvent* event) override;
+    bool eventFilter(QObject* object, QEvent* event) override;
 
     /// Saves the open tab set on the way out, so a session opened with a repository
     /// path before the window was visible is still remembered.
@@ -459,10 +460,6 @@ private:
     void runNextWrite();
     void pushStash(const QString& message, bool includeUntracked, const QStringList& paths,
                    const QString& failureTitle);
-    /// Stages, unstages or discards one hunk (or lines of it) as the reader saw it.
-    static bool applyHunkTo(RepoSession& session, const QString& path, int hunkIndex,
-                            const QVector<int>& lines, RepoSession::HunkApply what,
-                            QString* error);
     bool indexWriteBlocked();
     bool writesPending() const { return m_writeRunning || !m_writes.empty(); }
     /// The graph rows down to the bottom of the screen: what an in-place re-read walks.
@@ -508,7 +505,7 @@ private:
     void applyComparison(const QString& baseId, const QString& targetId, CompareMode mode,
                          const QString& label);
     void restoreRenderedFileFromView();
-    void showBlameFor(const QString& path);
+    void showBlameFor(const QString& path, int lineLimit);
     void showDocument(DiffView::Document document);
     void showCommitDetails(const QString& commitId, const CommitDetails& details);
     void showFileHistory(const QString& path);
@@ -543,11 +540,8 @@ private:
     /// `workingTree` says which of the two the file is read from; `staged` says which side,
     /// which decides the diff and whether the control offers Stage or Unstage.
     void renderFile(const QString& path, bool workingTree, bool staged = false);
-    void applyStagingRequest(const QString& path, int hunkIndex, const QVector<int>& lines,
-                             bool toIndex);
-    /// Asks first: the content was never committed, so the operation log cannot bring it
-    /// back.
-    void applyDiscardRequest(const QString& path, int hunkIndex, const QVector<int>& lines);
+    void applyHunkRequest(const QString& path, int hunkIndex, const QVector<int>& lines,
+                          RepoSession::HunkApply what);
     /// Re-selects `path` after a refresh, so a staged hunk does not make the open file
     /// disappear.
     void revealFileAfterRefresh(const QString& path, bool staged);
@@ -768,7 +762,35 @@ private:
         void operator()(RepoSession* session) const { session->retire(); }
     };
 
+    struct Location {
+        enum Page { Graph, Diff, Files } page = Graph;
+        QString commit;
+        QString path;
+        bool staged = false;
+        DiffView::Mode mode = DiffView::Mode::Unified;
+        FileBrowser::Location file;
+        QString base;
+        QString target;
+        QString label;
+        CompareMode comparison = CompareMode::TwoDot;
+
+        bool operator==(const Location&) const = default;
+    };
+    void rememberLocation();
+    void navigate(int delta);
+    void restoreLocation(int index);
+    void setCenterPage(QWidget* page);
+    bool m_navigating = false;
+
     struct RepoContext {
+        struct Visit {
+            Location target;
+            DiffView::Position reading;
+        };
+        QVector<Visit> locations{Visit{}};
+        int position = 0;
+        int pendingPosition = -1;
+
         QString path;  ///< canonical checkout path — the tab's identity
         QString alias; ///< display name when the reader renames the tab
         bool opened = false;
@@ -779,7 +801,6 @@ private:
         /// model was reset since (the operation that moved them already did).
         std::uint64_t historyDigest = 0;
         bool historyDigestKnown = false;
-        bool diffPageShown = false; ///< the file view was up when the tab was left
         quint64 historyGeneration = 0;
         /// The page is sticky while an operation is unfinished, so leaving it has to be
         /// remembered or the next refresh drags the reader back.

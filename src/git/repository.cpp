@@ -3155,14 +3155,19 @@ bool isHexToken(const std::string& token) {
 } // namespace
 
 std::vector<BlameLine> Repository::blame(const std::string& workDir, const std::string& path,
-                                          const Oid& revision) {
+                                          const Oid& revision, const std::string& contentsFile, int lineLimit) {
     if (workDir.empty()) {
         fail("cannot blame in a bare repository");
     }
     // `--line-porcelain` repeats the full header for every line, so each line is
     // self-contained and the parser need not remember the last commit it saw.
     std::vector<std::string> args = {"blame", "--line-porcelain"};
-    if (!revision.empty()) {
+    if (lineLimit > 0) {
+        args.push_back("-L1," + std::to_string(lineLimit));
+    }
+    if (!contentsFile.empty()) {
+        args.insert(args.end(), {"--contents", contentsFile});
+    } else if (!revision.empty()) {
         args.push_back(revision);
     }
     args.push_back("--");
@@ -4428,39 +4433,29 @@ void Repository::setConfigValue(const std::string& key, const std::string& value
     check(rc, "cannot write the configuration value " + key);
 }
 
-CommitSignature Repository::commitSignature(const std::string& revision) const {
-    CommitSignature signature;
-    const std::string workDir = workDirOf(m_repo).string();
-    if (workDir.empty()) {
-        fail("a bare repository has no working tree to check a signature in");
-    }
-    // `%G?` is a one-letter code and does not localise; `%GS`/`%GK` name the signer
-    // and the key. Reading this runs the signature check, so it is asked for one
-    // commit at a time and never while walking history.
-    const ProcessResult run =
-        runGit({"log", "-1", "--format=%G?%x1f%GS%x1f%GK", revision}, workDir);
+CommitMetadata Repository::commitMetadata(const std::string& revision) const {
+    const auto dir = git_repository_is_bare(m_repo) ? gitDirOf(m_repo) : workDirOf(m_repo);
+    const ProcessResult run = runGit(
+        {"log", "-1", "--no-show-signature", "--no-notes", "--encoding=UTF-8",
+         "--format=format:%G?%x00%GS%x00%GK%x00%T%x00%P%x00%e%x00%(trailers:only,unfold)%x00%B%x00",
+         revision, "--"}, dir.string());
     if (run.exitCode != 0) {
-        fail("cannot read the commit signature: " +
-             failureText(run));
+        fail("cannot read commit details: " + failureText(run));
     }
-    std::string line = run.out;
-    while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) {
-        line.pop_back();
+    CommitMetadata metadata;
+    std::istringstream fields(run.out);
+    std::string parents;
+    for (auto* field : {&metadata.signature.status, &metadata.signature.signer, &metadata.signature.key,
+                        &metadata.tree, &parents, &metadata.encoding, &metadata.trailers, &metadata.message}) {
+        if (!std::getline(fields, *field, '\0')) {
+            fail("incomplete commit details");
+        }
     }
-    const std::size_t first = line.find('\x1f');
-    if (first == std::string::npos) {
-        signature.status = line;
-        return signature;
+    std::istringstream ids(parents);
+    for (Oid id; ids >> id;) {
+        metadata.parents.push_back(id);
     }
-    signature.status = line.substr(0, first);
-    const std::size_t second = line.find('\x1f', first + 1);
-    if (second == std::string::npos) {
-        signature.signer = line.substr(first + 1);
-        return signature;
-    }
-    signature.signer = line.substr(first + 1, second - first - 1);
-    signature.key = line.substr(second + 1);
-    return signature;
+    return metadata;
 }
 
 Oid Repository::mergeBase(const Oid& a, const Oid& b) const {

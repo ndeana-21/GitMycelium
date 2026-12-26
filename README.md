@@ -168,14 +168,21 @@ repositories is sent. Turn it off in **Preferences → Appearance → Updates**.
 - Stage and unstage files, hunks or **single lines**. Discard hunks or lines.
 - Commit, amend, sign (GPG or SSH, via git), co-author trailers, commit templates,
   and "push after commit".
+- Select a commit to read its full message, co-authors and other trailers, author
+  and committer dates, object IDs and signature details. Click a parent ID to
+  follow it in the graph.
 - Stash: push, apply, pop, drop, and create a branch from a stash.
 - Apply patches (`git apply` for plain diffs, `git am` for mailboxes) and add paths
   to `.gitignore` or `info/exclude`.
 
 ### Diff viewer
 
-- Unified and side-by-side views, full-file view, word wrap, a minimap,
-  word-level emphasis and syntax highlighting.
+- Unified and side-by-side views keep line numbers and change markers in a separate
+  gutter. Tabs span four spaces. **Show … lines** expands unchanged code before,
+  between or after edits. **Hide … lines** folds it again.
+- **Blame** groups consecutive lines from the same commit. Click its hash to jump
+  to the graph. The staged view uses the file in the index.
+- Full-file view, aligned word wrap, a minimap, word-level emphasis and syntax highlighting.
 - Encoding selection and your configured external diff tool.
 
 ### Remotes and repositories
@@ -194,8 +201,10 @@ repositories is sent. Turn it off in **Preferences → Appearance → Updates**.
 - One search window (`Ctrl+P`, `Ctrl+F`): commands, branches and commits, matched by
   message, author, hash or branch name, optionally within a date range, with results
   streaming in as git finds them.
-- A Files tab: any commit's tree, a file's history across renames, and the history of
-  selected lines (`git log -L`).
+- The **Files** tab shows file types with icons. Browse the working tree or a
+  commit, follow files across renames or inspect selected lines (`git log -L`).
+- The mouse **Back** and **Forward** buttons retrace visits to commits, diffs,
+  blame and files. Each repository tab keeps its own history.
 - Hide any branch, folder or section from the graph with the eye in the branch panel;
   fold merged branches into their merge commits.
 - Command palette with every action, and a rebindable keymap.

@@ -56,6 +56,12 @@ QString resourceFor(Icon which) {
     case Icon::Pin: return QStringLiteral(":/icons/pin.svg");
     case Icon::Command: return QStringLiteral(":/icons/command.svg");
     case Icon::Lock: return QStringLiteral(":/icons/lock.svg");
+    case Icon::File: return QStringLiteral(":/icons/file.svg");
+    case Icon::Text: return QStringLiteral(":/icons/text.svg");
+    case Icon::Image: return QStringLiteral(":/icons/image.svg");
+    case Icon::Markdown: return QStringLiteral(":/icons/markdown.svg");
+    case Icon::Braces: return QStringLiteral(":/icons/braces.svg");
+    case Icon::Database: return QStringLiteral(":/icons/database.svg");
     case Icon::FileCode: return QStringLiteral(":/icons/file-code.svg");
     case Icon::Trash: return QStringLiteral(":/icons/trash-2.svg");
     case Icon::SortAscending: return QStringLiteral(":/icons/arrow-down-a-z.svg");
@@ -129,7 +135,7 @@ QString iconResource(Icon which) {
 const std::vector<Icon>& allIcons() {
     static const std::vector<Icon> all = [] {
         std::vector<Icon> out;
-        for (int i = 0; i <= static_cast<int>(Icon::FileCode); ++i) {
+        for (int i = 0; i <= static_cast<int>(Icon::SortDescending); ++i) {
             out.push_back(static_cast<Icon>(i));
         }
         return out;

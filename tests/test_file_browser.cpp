@@ -7,10 +7,14 @@
 #include "ui/file_browser.h"
 #include "ui/main_window.h"
 
+#include <QAbstractButton>
 #include <QDir>
 #include <QFile>
+#include <QMessageBox>
+#include <QScrollBar>
 #include <QTabBar>
 #include <QTemporaryDir>
+#include <QTreeView>
 #include <QtTest>
 
 using namespace gk;
@@ -67,6 +71,9 @@ private slots:
     void init();
     void cleanup();
     void aFileIsReadAndTracedAcrossARename();
+    void sideButtonsRestoreFileLineAndRenameHistory();
+    void sideButtonsStayInTheActiveTabAndRespectUnsavedEdits();
+    void fileIconsFollowTheExtension();
     void binaryHistoryLoadsContentOnDemand();
     void theWorkingTreeIsEditedInPlace();
     void aFileOpenInTheDiffOpensInTheFilesTab();
@@ -173,6 +180,119 @@ void FileBrowserTest::aFileIsReadAndTracedAcrossARename() {
     QVERIFY(!files->editable());
     QVERIFY(files->editor()->isReadOnly());
     QVERIFY(files->viewerTitle().endsWith(QStringLiteral("read-only")));
+}
+
+void FileBrowserTest::sideButtonsRestoreFileLineAndRenameHistory() {
+    const QByteArray longFile = QByteArray("readme\n").repeated(200);
+    QVERIFY(writeFile(m_path + "/readme.md", longFile));
+    MainWindow window;
+    window.setHeadless(true);
+    window.setAsyncReadsEnabled(true);
+    QVERIFY(window.openRepository(m_path));
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    FileBrowser* files = openFiles(window);
+    QVERIFY(files);
+    auto* viewport = files->editor()->viewport();
+    files->openFile("dir/b.txt");
+    QTRY_VERIFY(!files->busy());
+    files->showLineHistory(2, 2);
+    QTRY_VERIFY(!files->busy());
+    files->showHistoryEntry(0);
+    QTRY_VERIFY(!files->busy());
+    files->changesView()->setSplitView(true);
+    const auto revision = gitOut(m_path, {"rev-parse", "HEAD~2"});
+    QCOMPARE(files->changesView()->document().contentLabel, revision);
+    files->openFile("readme.md");
+    QTRY_VERIFY(!files->busy() && files->viewerText() == QString::fromUtf8(longFile));
+    auto* scroll = files->editor()->verticalScrollBar();
+    scroll->setValue(98);
+    QCOMPARE(scroll->value(), 98);
+    QTest::mouseClick(viewport, Qt::BackButton);
+    QTRY_VERIFY(!files->busy() && files->showingChanges());
+    QCOMPARE(files->selectedTreePath(), "dir/b.txt");
+    QCOMPARE(files->changesView()->document().path, "a.txt");
+    QCOMPARE(files->changesView()->document().contentLabel, revision);
+    QVERIFY(files->changesView()->splitView());
+    QCOMPARE(files->historyRowsForDiagnostics().size(), 3);
+    QTest::mouseClick(files->changesView(), Qt::BackButton);
+    QVERIFY(files->showingChanges() && !files->changesView()->splitView());
+    QTest::mouseClick(files->changesView(), Qt::BackButton);
+    QVERIFY(!files->showingChanges());
+    QTest::mouseClick(viewport, Qt::BackButton);
+    QTRY_VERIFY(!files->busy() && files->historyRowsForDiagnostics().size() == 5);
+    QTest::mouseClick(viewport, Qt::ForwardButton);
+    QTest::mouseClick(viewport, Qt::ForwardButton);
+    QTest::mouseClick(files, Qt::ForwardButton);
+    QTest::mouseClick(files, Qt::ForwardButton);
+    QTRY_VERIFY(!files->busy());
+    QCOMPARE(files->selectedTreePath(), "readme.md");
+    QCOMPARE(files->viewerText(), QString::fromUtf8(longFile));
+    QCOMPARE(scroll->value(), 98);
+    QVERIFY(!files->showingChanges());
+}
+
+void FileBrowserTest::sideButtonsStayInTheActiveTabAndRespectUnsavedEdits() {
+    QTemporaryDir other;
+    QVERIFY(git(other.path(), {"init", "-q", "-b", "other"}));
+    QVERIFY(git(other.path(), {"commit", "--allow-empty", "-qm", "root"}));
+    MainWindow window;
+    window.setHeadless(true);
+    QVERIFY(window.openRepository(m_path));
+    auto* files = openFiles(window);
+    QVERIFY(files);
+    files->openFile("readme.md");
+    files->openFile("crlf.txt");
+    QTRY_VERIFY(!files->busy());
+    QVERIFY(window.openRepository(other.path()));
+    QTest::mouseClick(&window, Qt::BackButton);
+    QCOMPARE(window.currentBranchName(), std::string("other"));
+    window.tabsForDiagnostics("activate", {"0"});
+    QTRY_VERIFY(!files->busy() && files->openPath() == "crlf.txt");
+    QCOMPARE(files->selectedTreePath(), "crlf.txt");
+    auto* viewport = files->editor()->viewport();
+    files->editor()->insertPlainText("draft ");
+    QVERIFY(files->modified());
+    files->setHeadless(false);
+    QTimer::singleShot(0, &window, [] {
+        if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+            box->button(QMessageBox::Cancel)->click();
+        }
+    });
+    QTest::mouseClick(viewport, Qt::BackButton);
+    QCOMPARE(files->openPath(), "crlf.txt");
+    QVERIFY(files->modified());
+    QCOMPARE(readFile(m_path + "/crlf.txt"), QByteArray("first\r\nsecond\r\n"));
+    files->setHeadless(true);
+    QTest::mouseClick(viewport, Qt::BackButton);
+    QTRY_VERIFY(!files->busy() && files->openPath() == "readme.md");
+    QCOMPARE(readFile(m_path + "/crlf.txt"), QByteArray("draft first\r\nsecond\r\n"));
+    QTest::mouseClick(viewport, Qt::ForwardButton);
+    QTRY_VERIFY(!files->busy() && files->viewerText().startsWith("draft first"));
+}
+
+void FileBrowserTest::fileIconsFollowTheExtension() {
+    for (const QString& name : QStringList{"file.cpp", "sample.JSON", "icon.PNG", "unknown", "a.sh"}) {
+        QVERIFY(writeFile(m_path + "/" + name, "text\n"));
+    }
+    MainWindow window;
+    window.setHeadless(true);
+    QVERIFY(window.openRepository(m_path));
+    FileBrowser* files = openFiles(window);
+    QVERIFY(files);
+    QTRY_VERIFY(!files->busy());
+    auto* tree = files->findChild<QTreeView*>("filesTree");
+    QVERIFY(tree);
+    QSet<qint64> icons;
+    auto* model = tree->model();
+    QCOMPARE(model->rowCount(), 8);
+    for (int i = 0; i < model->rowCount(); ++i) {
+        const auto index = model->index(i, 0);
+        const auto icon = index.data(Qt::DecorationRole).value<QIcon>();
+        QVERIFY2(!icon.pixmap(16).isNull(), qPrintable(index.data().toString()));
+        icons.insert(icon.cacheKey());
+    }
+    QCOMPARE(icons.size(), model->rowCount());
 }
 
 void FileBrowserTest::binaryHistoryLoadsContentOnDemand() {

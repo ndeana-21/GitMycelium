@@ -17,10 +17,12 @@ class QPushButton;
 class QStackedWidget;
 class QToolButton;
 class QTreeView;
+class QTextBrowser;
 
 namespace gk {
 
 class Skeleton;
+class ElidedLabel;
 
 class CommitFilesModel;
 class WorkingTreePanel;
@@ -32,12 +34,13 @@ public:
     explicit CommitDetailsPanel(QWidget* parent = nullptr);
 
     void showCommit(const CommitInfo& commit, const std::vector<ChangedFile>& files,
-                    bool amendable);
+                    bool amendable, const CommitMetadata& metadata = {}, const QString& preferred = {});
     /// Two revisions side by side: the files that differ between them, with no single
     /// commit to describe. Nothing here is amendable. `label` overrides the default
     /// `base..target` heading, for a three-dot range or a working-tree target.
     void showComparison(const QString& base, const QString& target,
-                        const std::vector<ChangedFile>& files, const QString& label = {});
+                        const std::vector<ChangedFile>& files, const QString& label = {},
+                        const QString& preferred = {});
     void showWorkingTree(const std::vector<FileChange>& changes);
     /// The Commit Panel shows `paths` staged (or unstaged) before the index is written.
     void moveWorkingTreeFiles(const QStringList& paths, bool toStaged);
@@ -48,9 +51,6 @@ public:
     bool workingTreeLoading() const;
     void setWorkingTreeBranch(const QString& name, const QColor& color);
     void clear();
-    /// Reports the selected commit's signature. `status` is git's `%G?` letter;
-    /// the panel turns it into a sentence. Cleared by the modes that have no commit.
-    void setSignatureInfo(const CommitSignature& signature);
     void setMode(CommitFilesModel::Mode mode);
     bool showingWorkingTree() const { return m_workingTree; }
     bool comparing() const { return m_comparing; }
@@ -114,6 +114,7 @@ private:
     void buildUi();
     void wireWorkingTree();
     void refreshMessageState();
+    void refreshMetadata();
     void refreshSummary();
     void onFileSelectionChanged();
     void cycleSort();
@@ -130,11 +131,10 @@ private:
     QPushButton* m_amend = nullptr;
 
     QLabel* m_avatar = nullptr;
-    QLabel* m_author = nullptr;
-    QLabel* m_when = nullptr;
-    QLabel* m_parent = nullptr;
+    ElidedLabel* m_author = nullptr;
+    ElidedLabel* m_email = nullptr;
+    QTextBrowser* m_metadata = nullptr;
     QLabel* m_summary = nullptr;
-    QLabel* m_signature = nullptr;
 
     QToolButton* m_sort = nullptr;
     /// Which order the file list is in. Kept beside the button because the button is
@@ -152,7 +152,8 @@ private:
     QWidget* m_bodyArea = nullptr;
     QString m_originalMessage;
     QString m_commitId;
-    Signature m_lastAuthor;
+    CommitInfo m_commit;
+    CommitMetadata m_info;
     bool m_amendable = false;
     bool m_workingTree = false;
     bool m_comparing = false;

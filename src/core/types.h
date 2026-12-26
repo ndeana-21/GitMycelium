@@ -78,6 +78,16 @@ struct CommitSignature {
     std::string key;
 };
 
+/// Selected commit only. The graph can omit parents and flatten a multiline subject.
+struct CommitMetadata {
+    CommitSignature signature;
+    Oid tree;
+    std::vector<Oid> parents;
+    std::string encoding;
+    std::string trailers;
+    std::string message;
+};
+
 /// One line of a file and the commit it came from.
 ///
 /// `finalLine` is the line's number in the file now; `originalLine` its number in the
@@ -242,6 +252,7 @@ struct DiffLine {
     /// newline. A patch that forgets it gives the staged blob a trailing newline
     /// the working file does not have.
     bool noNewline = false;
+    bool operator==(const DiffLine&) const = default;
 };
 
 struct DiffHunk {
@@ -250,6 +261,7 @@ struct DiffHunk {
     int newStart = 0;
     int newLines = 0;
     std::vector<DiffLine> lines;
+    bool operator==(const DiffHunk&) const = default;
 };
 
 struct FileDiff {

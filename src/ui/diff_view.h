@@ -13,14 +13,14 @@ class QComboBox;
 class QLabel;
 class QSplitter;
 class QStackedWidget;
-class QTextBrowser;
-class QTextEdit;
+class QTimer;
 class QToolButton;
 
 namespace gk {
 
 class Skeleton;
 class DiffMinimap;
+class DiffPane;
 class ElidedLabel;
 
 class DiffView : public QWidget {
@@ -57,23 +57,25 @@ public:
     bool loading() const;
     void clear();
 
-    /// Re-renders the shown document after a theme or zoom change: the markup
-    /// carries the monospace size and the colours, so it has to be rebuilt rather
-    /// than merely repainted.
     void refreshTheme();
 
     QString codec() const { return m_codec; }
     void setCodec(const QString& codec);
-    /// Switches between the diff and the file's content. Used by the headless
-    /// snapshot, which cannot click a toggle.
-    void setFileView(bool on);
-    bool fileView() const { return m_fileView; }
-    bool splitView() const { return m_split; }
-    /// Switches the diff between unified and side-by-side. Used by the headless
-    /// snapshot and by tests, which cannot click the toggle.
-    void setSplitView(bool on);
-    bool blameView() const { return m_blame; }
-    void setBlameView(bool on);
+    enum class Mode { Unified, Split, File, Blame };
+    struct Position {
+        int scroll = 0;
+        QHash<int, int> expanded;
+    };
+    Position position() const;
+    void restorePosition(const Position& position);
+    Mode mode() const { return m_mode; }
+    void setMode(Mode mode);
+    bool fileView() const { return m_mode == Mode::File; }
+    bool splitView() const { return m_mode == Mode::Split; }
+    bool blameView() const { return m_mode == Mode::Blame; }
+    void setFileView(bool on) { setMode(on ? Mode::File : Mode::Unified); }
+    void setSplitView(bool on) { setMode(on ? Mode::Split : Mode::Unified); }
+    void setBlameView(bool on) { setMode(on ? Mode::Blame : Mode::Unified); }
     /// Supplies the blame for the file currently shown. The window fetches it, because
     /// the viewer holds no repository.
     void setBlame(std::vector<BlameLine> lines);
@@ -98,10 +100,13 @@ public:
     void goToNextChange();
     void goToPreviousChange();
     int currentChange() const { return m_currentHunk; }
-    int changeCount() const { return m_hunkHeaders.size(); }
+    int changeCount() const { return static_cast<int>(m_document.diff.hunks.size()); }
 
 signals:
     void closeRequested();
+    void modeChanged();
+    void positionChanged();
+    void documentShown();
     /// The user picked a codec. The caller remembers it: a project written in
     /// CP1251 is written in CP1251 in every file.
     void codecChosen(QString codec);
@@ -115,7 +120,7 @@ signals:
     void discardRequested(QString path, int hunkIndex, QVector<int> lines);
     /// Blame was switched on for the shown file; the window fetches it and calls
     /// setBlame(), because the viewer holds no repository.
-    void blameRequested(QString path);
+    void blameRequested(QString path, int lineLimit);
     void contentRequested(QString path);
     void commitActivated(QString commit);
     /// The reader asked to open the shown file in the configured external diff tool.
@@ -124,6 +129,7 @@ signals:
 
 protected:
     void resizeEvent(QResizeEvent* event) override;
+    void showEvent(QShowEvent* event) override;
 
 private:
     /// The mode buttons drop their words when the pane is narrower than the bar
@@ -133,38 +139,32 @@ private:
     void buildUi();
     void rebuild();
     QString decodeBytes(const std::string& bytes) const;
-    QString renderDiff();
-    QString renderContent() const;
-    /// One side of the side-by-side view as HTML. The two sides are built from the
-    /// same aligned rows, so a change reads across and the rows stay in step.
-    QString renderSplit(bool left);
-    QString renderBlame() const;
-    void updateHunkHeaders();
+    friend class DiffPane;
+    static constexpr int kMaxLines = 5000;
+    void renderChanges();
+    void renderContent();
+    void requestBlame();
+    void toggleContext(int gap, int offset = -1);
     void gotoChange(int delta);
-    void showMessage(const QString& html);
-    void showSplitMessage(const QString& html);
+    void showMessage(const QString& text);
     void emitStaging(int hunkIndex, const QVector<int>& lines);
     void emitDiscard(int hunkIndex, const QVector<int>& lines);
-    /// The hunk and line a point in the diff lands on, from the map built while
-    /// rendering. `line` is -1 for a hunk header or a place outside any hunk.
-    QPair<int, int> hunkAt(const QPoint& pos) const;
-    QPair<int, int> hunkAtPane(QTextBrowser* pane, const QVector<QPair<int, int>>& map,
-                               const QPoint& pos) const;
-    void showHunkMenu(QTextBrowser* pane, const QVector<QPair<int, int>>& map, const QPoint& pos);
+    void showHunkMenu(DiffPane* pane, const QPoint& pos);
     /// Mirrors `source`'s vertical scroll onto the other split pane. Guarded so the
     /// two scrollbars do not drive each other forever.
-    void syncScrollFrom(QTextBrowser* source);
+    void syncScrollFrom(DiffPane* source);
+    void alignSplitRows();
     void updateMinimap();
     void updateMinimapViewport();
 
     Document m_document;
     QString m_codec;
-    bool m_fileView = false;
-    bool m_split = false;
-    bool m_blame = false;
+    Mode m_mode = Mode::Unified;
     bool m_wrap = false;
     bool m_syncingScroll = false;
+    bool m_rebuilding = false;
     QHash<int, BlameLine> m_blameByLine;
+    bool m_blameRequested = false;
 
     ElidedLabel* m_pathLabel = nullptr;
     QWidget* m_bar = nullptr;
@@ -182,23 +182,16 @@ private:
     QStackedWidget* m_pages = nullptr;
     Skeleton* m_skeleton = nullptr;
     QSplitter* m_splitter = nullptr;
+    QTimer* m_alignment = nullptr;
     DiffMinimap* m_minimap = nullptr;
-    /// A text browser, not a plain text edit: the per-hunk stage buttons are links,
-    /// and a read-only browser is what makes them clickable.
-    QTextBrowser* m_text = nullptr;
-    QTextBrowser* m_textLeft = nullptr;
-    QTextBrowser* m_textRight = nullptr;
+    DiffPane* m_text = nullptr;
+    DiffPane* m_textLeft = nullptr;
+    DiffPane* m_textRight = nullptr;
 
-    /// The rendered text of each hunk's header, used to find the hunk in the
-    /// document. Searching for the header is steadier than remembering character
-    /// offsets, which HTML rendering moves.
-    QVector<QString> m_hunkHeaders;
+    QVector<int> m_hunkBlocks;
     int m_currentHunk = -1;
-    /// One entry per rendered block: which hunk and line it is. Used to turn a
-    /// right-click on a line back into the change it belongs to. The side-by-side
-    /// view keeps one per pane.
-    QVector<QPair<int, int>> m_lineMap;
-    QVector<QPair<int, int>> m_lineMapRight;
+    QHash<int, int> m_expanded;
+    int m_contentLines = 0;
 };
 
 } // namespace gk

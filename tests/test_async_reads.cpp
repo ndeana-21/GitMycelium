@@ -5,6 +5,7 @@
 #include "git/cli.h"
 #include "git/repository.h"
 #include "repo/repo_session.h"
+#include "ui/commit_details_panel.h"
 #include "ui/commit_graph_view.h"
 #include "ui/conflict_view.h"
 #include "ui/graph_operation_panel.h"
@@ -20,12 +21,15 @@
 #include <QDir>
 #include <QFile>
 #include <QLabel>
+#include <QPlainTextEdit>
 #include <QPushButton>
+#include <QScrollBar>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTreeView>
 #include <QTextBrowser>
 #include <QTimer>
+#include <QToolButton>
 #include <QtTest>
 
 #include <algorithm>
@@ -127,6 +131,9 @@ private slots:
     void linkedWorktreeChangesArriveAfterTheSnapshot();
     void binaryContentWaitsForFileView();
     void blameAndHistoryFollowTheSelectedFile();
+    void mouseHistoryFollowsBlameToTheCommitAndBack();
+    void mouseHistoryRemembersTheFileAndTheIndexSide();
+    void commitDetailsShowTrailersAndLinkBothParents();
     void anUntrackedFileDiffsWithoutWalkingTheTree();
     void anEditMadeOutsideReachesTheOpenDiff();
     void aStashMadeOutsideReloadsTheGraph();
@@ -630,17 +637,13 @@ void AsyncReadsTest::blameAndHistoryFollowTheSelectedFile() {
     auto* panel = window.findChild<WorkingTreePanel*>();
     QVERIFY(diff && panel);
     QTRY_COMPARE(diff->document().path, QStringLiteral("f.txt"));
+    window.showDiffPage();
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
     QSignalSpy requests(diff, &DiffView::blameRequested);
     window.commandPaletteForDiagnostics("Toggle Blame", true);
-    const auto hasBlame = [diff] {
-        for (auto* pane : diff->findChildren<QTextBrowser*>()) {
-            if (pane->toPlainText().contains("Not committed")) {
-                return true;
-            }
-        }
-        return false;
-    };
-    QTRY_VERIFY(hasBlame());
+    QTRY_VERIFY(diff->findChild<QLabel*>("blameUncommitted"));
+    QCOMPARE(diff->findChild<QLabel*>("blameUncommitted")->text(), "Not committed");
     QCOMPARE(requests.size(), 1);
     diff->setBlameView(false);
 
@@ -655,6 +658,141 @@ void AsyncReadsTest::blameAndHistoryFollowTheSelectedFile() {
     QVERIFY(QThreadPool::globalInstance()->waitForDone(5000));
     QCoreApplication::processEvents();
     QCOMPARE(dialogs.histories, 1);
+}
+
+void AsyncReadsTest::mouseHistoryFollowsBlameToTheCommitAndBack() {
+    QVERIFY(writeFile(m_repo + "/a.txt", "selected first\n"));
+    QVERIFY(writeFile(m_repo + "/f.txt", QString("prefix\n").repeated(80) + "one\ntwo\n"));
+    QVERIFY(git(m_repo, {"add", "-A"}));
+    QVERIFY(git(m_repo, {"commit", "-qm", "prepend lines"}));
+    MainWindow window;
+    window.setHeadless(true);
+    window.setAsyncReadsEnabled(true);
+    QVERIFY(window.openRepository(m_repo));
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    auto* graph = window.findChild<CommitGraphView*>();
+    auto* diff = window.findChild<DiffView*>();
+    const auto base = revParse(m_repo, "HEAD~2");
+    const auto tip = revParse(m_repo, "HEAD");
+    QTRY_VERIFY(allReady(window.loadingStateForDiagnostics()));
+    auto* model = modelOf(window);
+    QTRY_VERIFY(model->rowForCommit(base) >= 0);
+    window.selectCommitRow(model->rowForCommit(base));
+    window.selectCommitRow(model->rowForCommit(tip));
+    QTest::mouseClick(graph->viewport(), Qt::BackButton);
+    QCOMPARE(graph->currentIndex().row(), model->rowForCommit(base));
+    QTest::mouseClick(graph->viewport(), Qt::ForwardButton);
+    QCOMPARE(graph->currentIndex().row(), model->rowForCommit(tip));
+    QTRY_VERIFY(allReady(window.loadingStateForDiagnostics()) && diff->document().path == "a.txt");
+    auto* panel = window.findChild<CommitDetailsPanel*>();
+    QVERIFY(panel->selectPath("f.txt", false));
+    window.showDiffPage();
+    QTRY_VERIFY(diffShows(diff, "two"));
+    diff->setBlameView(true);
+    for (auto* pane : diff->findChildren<QTextBrowser*>()) {
+        if (pane->isVisible()) {
+            pane->verticalScrollBar()->setValue(pane->verticalScrollBar()->maximum());
+        }
+    }
+    const auto scroll = diff->position().scroll;
+    QVERIFY(scroll > 0);
+    QTRY_COMPARE(diff->findChildren<QToolButton*>("blameCommit").size(), 3);
+    for (auto* badge : diff->findChildren<QToolButton*>("blameCommit")) {
+        if (badge->text() == base.left(8)) {
+            QTest::mouseClick(badge, Qt::LeftButton);
+            break;
+        }
+    }
+    QVERIFY(graph->isVisible());
+    QCOMPARE(graph->currentIndex().row(), model->rowForCommit(base));
+    QTest::mouseClick(graph->viewport(), Qt::BackButton);
+    QVERIFY(window.diffPageVisible() && diff->blameView());
+    QCOMPARE(graph->currentIndex().row(), model->rowForCommit(tip));
+    QTRY_VERIFY(allReady(window.loadingStateForDiagnostics()) && diffShows(diff, "two"));
+    QTRY_COMPARE(diff->findChildren<QToolButton*>("blameCommit").size(), 3);
+    QCOMPARE(diff->document().path, "f.txt");
+    QCOMPARE(diff->position().scroll, scroll);
+    QTest::mouseClick(diff, Qt::ForwardButton);
+    QVERIFY(graph->isVisible());
+    QCOMPARE(graph->currentIndex().row(), model->rowForCommit(base));
+    QTest::mouseClick(graph->viewport(), Qt::BackButton);
+    diff->setSplitView(true);
+    QTest::mouseClick(diff, Qt::ForwardButton);
+    QVERIFY(window.diffPageVisible() && diff->splitView());
+}
+
+void AsyncReadsTest::mouseHistoryRemembersTheFileAndTheIndexSide() {
+    QVERIFY(git(m_repo, {"add", "f.txt"}));
+    QVERIFY(writeFile(m_repo + "/f.txt", "working\n"));
+    QVERIFY(writeFile(m_repo + "/z.txt", "another\n"));
+    MainWindow window;
+    window.setHeadless(true);
+    window.setAsyncReadsEnabled(true);
+    QVERIFY(window.openRepository(m_repo));
+    auto* diff = window.findChild<DiffView*>();
+    auto* panel = window.findChild<WorkingTreePanel*>();
+    QTRY_VERIFY(allReady(window.loadingStateForDiagnostics()));
+    QVERIFY(panel->selectPath("f.txt", true));
+    window.showDiffPage();
+    QVERIFY(panel->selectPath("f.txt", false));
+    QVERIFY(panel->selectPath("z.txt", false));
+    QTest::mouseClick(diff, Qt::BackButton);
+    QTRY_VERIFY(diffShows(diff, "working"));
+    QCOMPARE(diff->document().staging, DiffView::Staging::Stage);
+    QTest::mouseClick(diff, Qt::BackButton);
+    QTRY_COMPARE(diff->document().staging, DiffView::Staging::Unstage);
+    QVERIFY(diffShows(diff, "dirty"));
+    QTest::mouseClick(diff, Qt::ForwardButton);
+    QTest::mouseClick(diff, Qt::ForwardButton);
+    QTRY_COMPARE(diff->document().path, "z.txt");
+    QVERIFY(diffShows(diff, "another"));
+}
+
+void AsyncReadsTest::commitDetailsShowTrailersAndLinkBothParents() {
+    QVERIFY(git(m_repo, {"checkout", "-qb", "topic"}));
+    QVERIFY(git(m_repo, {"commit", "-qam", "topic change"}));
+    QVERIFY(git(m_repo, {"checkout", "-q", "main"}));
+    const QString message = "Integrate topic\n\nBody <literal> & text\n\n"
+                            "Co-authored-by: Alex <alex@example.com>\n"
+                            "co-authored-by: Bob <bob@example.com>\nReviewed-by: Sam <sam@example.com>";
+    QVERIFY(git(m_repo, {"merge", "--no-ff", "-qm", message, "topic"}));
+    const auto head = revParse(m_repo, "HEAD");
+    const auto first = revParse(m_repo, "HEAD^1");
+    const auto second = revParse(m_repo, "HEAD^2");
+    const auto tree = revParse(m_repo, "HEAD^{tree}");
+    MainWindow window;
+    window.setHeadless(true);
+    window.setAsyncReadsEnabled(true);
+    QVERIFY(window.openRepository(m_repo));
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    auto* model = modelOf(window);
+    QTRY_VERIFY(model->rowForCommit(head) >= 0);
+    window.selectCommitRow(model->rowForCommit(head));
+    auto* panel = window.findChild<CommitDetailsPanel*>();
+    auto* metadata = panel->findChild<QTextBrowser*>("commitMetadata");
+    auto* editor = panel->findChild<QPlainTextEdit*>("commitMessage");
+    QVERIFY(metadata && editor);
+    QTRY_VERIFY(metadata->isVisible() && metadata->toPlainText().contains(tree));
+    const auto text = metadata->toPlainText();
+    QVERIFY2(text.count("Co-author") == 2, qPrintable(text));
+    QVERIFY(text.contains("Alex <alex@example.com>") && text.contains("Bob <bob@example.com>"));
+    QVERIFY(text.contains("Reviewed-by") && text.contains("Sam <sam@example.com>"));
+    QVERIFY(text.contains("Committer") && text.contains("Authored") && text.contains("Committed"));
+    QVERIFY(text.contains(head));
+    QVERIFY(text.contains(first) && text.contains(second));
+    QCOMPARE(editor->toPlainText(), message + '\n');
+    auto cursor = metadata->document()->find(second);
+    cursor.setPosition(cursor.selectionStart() + 2);
+    metadata->setTextCursor(cursor);
+    metadata->ensureCursorVisible();
+    QTest::mouseClick(metadata->viewport(), Qt::LeftButton, Qt::NoModifier,
+                      metadata->cursorRect(cursor).center());
+    auto* graph = window.findChild<CommitGraphView*>();
+    QCOMPARE(graph->currentIndex().row(), model->rowForCommit(second));
+    QTest::mouseClick(graph->viewport(), Qt::BackButton);
+    QCOMPARE(graph->currentIndex().row(), model->rowForCommit(head));
 }
 
 void AsyncReadsTest::anEditMadeOutsideReachesTheOpenDiff() {

@@ -73,6 +73,7 @@ private slots:
 
     void blameNamesTheCommitPerLine();
     void blameOfTheWorkingTreeMarksUncommittedLines();
+    void stagedBlameFollowsIndexLineNumbers();
     void fileHistoryFollowsARename();
     void fileHistoryIsNewestFirst();
     void fileHistoryStreamsInOrder();
@@ -148,6 +149,22 @@ void BlameTest::blameOfTheWorkingTreeMarksUncommittedLines() {
     QVERIFY(!lines[1].uncommitted);
     QVERIFY(lines[2].uncommitted);
     QVERIFY(lines[2].commit.empty());
+}
+
+void BlameTest::stagedBlameFollowsIndexLineNumbers() {
+    QVERIFY(writeFile(m_path, "file.txt", "inserted\nalpha\nBRAVO\ncharlie\n"));
+    QVERIFY(git(m_path, {"add", "file.txt"}));
+    QVERIFY(writeFile(m_path, "file.txt", "only in the working tree\n"));
+    RepoSession session;
+    QVERIFY(session.open(m_path));
+    const auto lines = session.blame("file.txt", {}, true);
+    QCOMPARE(lines.size(), std::size_t(4));
+    QCOMPARE(session.blame("file.txt", {}, true, 2).size(), std::size_t(2));
+    QCOMPARE(session.blame("file.txt", "HEAD", false, 1).size(), std::size_t(1));
+    QVERIFY(lines[0].uncommitted);
+    QCOMPARE(QString::fromStdString(lines[1].commit), m_c1);
+    QCOMPARE(QString::fromStdString(lines[2].commit), gitOut(m_path, {"rev-parse", "HEAD"}).trimmed());
+    QCOMPARE(QString::fromStdString(lines[3].commit), m_c1);
 }
 
 void BlameTest::fileHistoryFollowsARename() {

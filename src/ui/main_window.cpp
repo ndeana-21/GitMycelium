@@ -85,6 +85,9 @@
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QMouseEvent>
+#include <QScopedValueRollback>
+#include <QScrollBar>
 
 #include <cstdio>
 #include <QTimer>
@@ -174,7 +177,7 @@ CommitDetails readCommitDetails(RepoSession& session, const QString& commitId) {
     details.amendable = commitId == QString::fromStdString(session.info().headId);
     // Asked for one commit, on selection: reading `%G?` runs the signature check,
     // which is not something to do for every row of the graph.
-    details.signature = session.commitSignature(commitId);
+    details.metadata = session.commitMetadata(commitId);
     return details;
 }
 
@@ -276,6 +279,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     loadGraphAnimation();
     setWindowTitle(QStringLiteral("GitMycelium"));
     resize(1500, 900);
+    qApp->installEventFilter(this);
 }
 
 void MainWindow::setAvatarsAllowed(bool on) {
@@ -524,7 +528,6 @@ void MainWindow::saveActiveState() {
     context->columnMode = m_columnMode;
     context->timelinePeriod = m_timelinePeriod;
     context->conflictPageDismissed = m_conflictPageDismissed;
-    context->diffPageShown = diffPageVisible();
     // Flush a column drag the debounce timer has not written yet. Only for a
     // context that was already on screen: opening a repository into the empty
     // starting context also lands here, and flushing then would save the default
@@ -573,6 +576,11 @@ void MainWindow::activateContext(int index) {
     if (index < 0 || index >= static_cast<int>(m_contexts.size())) {
         return;
     }
+    if (active() && index != m_active && m_fileBrowser && !m_fileBrowser->confirmLeave()) {
+        rebuildTabBar();
+        return;
+    }
+    QScopedValueRollback navigating(m_navigating, true);
     // No "already active" shortcut: opening a repository into the empty starting
     // context activates the index it already has, and that still has to refresh.
     saveActiveState();
@@ -589,11 +597,13 @@ void MainWindow::activateContext(int index) {
     const QString shownFile = m_renderedPath;
     const QString shownContext = m_renderedContext;
     const bool shownStaged = m_renderedStaged;
+    const auto& location = context->locations.at(context->position).target;
     invalidateFileSelection();
     if (m_diffView) {
         m_diffView->clear();
+        m_diffView->setMode(location.page == Location::Diff ? location.mode : DiffView::Mode::Unified);
     }
-    if (context->diffPageShown && !shownFile.isEmpty()) {
+    if (location.page == Location::Diff) {
         showDiffPage();
     } else {
         showGraphPage();
@@ -677,13 +687,18 @@ void MainWindow::activateContext(int index) {
     loadPreflight();
     loadPrevention();
     loadSubmoduleAutoupdate();
-    if (!m_selectedCommitId.isEmpty()) {
+    if (!m_compareBase.isEmpty()) {
+        applyComparison(m_compareBase, m_compareTarget, m_compareMode, m_compareLabel);
+    } else if (!m_selectedCommitId.isEmpty()) {
         selectCommit(m_selectedCommitId);
     }
     const bool workingTreeFile =
         shownContext == QStringLiteral("staged") || shownContext == QStringLiteral("unstaged");
     if (!shownFile.isEmpty() && (workingTreeFile || shownContext == m_selectedCommitId)) {
         renderFile(shownFile, workingTreeFile, shownStaged);
+    }
+    if (location.page == Location::Files) {
+        restoreLocation(context->position);
     }
     noteRecentRepository(*context);
     saveTabs();
@@ -867,6 +882,9 @@ void MainWindow::closeContext(int index) {
         return;
     }
     const bool wasActive = index == m_active;
+    if (wasActive && !m_fileBrowser->confirmLeave()) {
+        return;
+    }
     // Detach the views when the tab being closed is the one on screen: the context
     // owns the models they point at, and a view left holding a freed model is the
     // shape of the crash this window already learned once.
@@ -920,6 +938,8 @@ void MainWindow::keepOnlyContext(int keep) {
     }
     if (keep == m_active) {
         saveActiveState();
+    } else if (!m_fileBrowser->confirmLeave()) {
+        return;
     }
     if (m_commitView) {
         m_commitView->setModel(nullptr);
@@ -935,6 +955,9 @@ void MainWindow::keepOnlyContext(int keep) {
 }
 
 void MainWindow::closeAllContexts() {
+    if (!m_fileBrowser->confirmLeave()) {
+        return;
+    }
     if (m_commitView) {
         m_commitView->setModel(nullptr);
     }
@@ -1067,6 +1090,7 @@ void MainWindow::restoreTabs() {
 }
 
 MainWindow::~MainWindow() {
+    qApp->removeEventFilter(this);
     if (m_workerAlive) {
         *m_workerAlive = false;
     }
@@ -1355,11 +1379,46 @@ void MainWindow::buildUi() {
     m_fileBrowser = new FileBrowser(this);
     m_fileBrowser->setSession(m_session);
     connect(m_fileBrowser, &FileBrowser::commitActivated, this, &MainWindow::revealCommit);
+    connect(m_fileBrowser, &FileBrowser::locationChanged, this, [this] {
+        if (m_centerStack->currentWidget() == m_fileBrowser) {
+            rememberLocation();
+        }
+    });
+    connect(m_fileBrowser->editor()->verticalScrollBar(), &QScrollBar::valueChanged, this, [this](int value) {
+        if (!m_navigating && active() && m_fileBrowser->editor()->isVisible()) {
+            auto& visit = active()->locations[active()->position];
+            if (visit.target.page == Location::Files && visit.target.file == m_fileBrowser->location()) {
+                visit.reading.scroll = value;
+            }
+        }
+    });
     connect(m_fileBrowser, &FileBrowser::fileSaved, this, [this](const QString& path) {
         refreshPanels();
         setStatus(QStringLiteral("Saved %1.").arg(path));
     });
     m_centerStack->addWidget(m_fileBrowser);
+    for (auto* view : {m_diffView, m_fileBrowser->changesView()}) {
+        connect(view, &DiffView::positionChanged, this, [this, view] {
+            if (!m_navigating && view->isVisible() && active()) {
+                active()->locations[active()->position].reading = view->position();
+            }
+        });
+        connect(view, &DiffView::documentShown, this, [this, view] {
+            const auto* context = active();
+            if (!context) {
+                return;
+            }
+            const auto& visit = context->locations.at(context->position);
+            const auto& target = visit.target;
+            const bool match = view == m_diffView
+                ? target.page == Location::Diff && target.path == view->document().path &&
+                  target.commit == m_selectedCommitId && target.staged == m_renderedStaged
+                : target.page == Location::Files && target.file.change == view->document().contentLabel;
+            if (match && target.mode == view->mode()) {
+                view->restorePosition(visit.reading);
+            }
+        });
+    }
     sizeToCurrentPage(m_centerStack);
 
     // History and Files share the centre: the graph (with a file's diff over it), or the
@@ -1885,6 +1944,9 @@ void MainWindow::buildChangesPanel() {
     connect(m_details, &CommitDetailsPanel::fileSelected, this,
             [this](const QString& path, bool staged) {
                 renderFile(path, m_details->showingWorkingTree(), staged);
+                if (diffPageVisible()) {
+                    rememberLocation();
+                }
             });
     connect(m_details, &CommitDetailsPanel::fileActivated, this,
             [this](const QString& path, bool staged) {
@@ -1893,8 +1955,7 @@ void MainWindow::buildChangesPanel() {
             });
     connect(m_details, &CommitDetailsPanel::messageAmendRequested, this,
             [this](const QString& message) { amendSelectedCommitMessage(message); });
-    connect(m_details, &CommitDetailsPanel::commitActivated, this,
-            [this](const QString& commitId) { selectCommit(commitId); });
+    connect(m_details, &CommitDetailsPanel::commitActivated, this, &MainWindow::revealCommit);
 
     connect(m_details, &CommitDetailsPanel::stageRequested, this,
             [this](const QStringList& paths) { applyToFiles(paths, StageOp::Stage); });
@@ -1944,16 +2005,22 @@ void MainWindow::buildChangesPanel() {
     // Connected after the viewer exists: a connect to a null pointer only warns at
     // run time, and the ✕ that silently stops working is the whole result.
     connect(m_diffView, &DiffView::closeRequested, this, &MainWindow::showGraphPage);
+    connect(m_diffView, &DiffView::modeChanged, this, [this] {
+        if (diffPageVisible()) {
+            rememberLocation();
+        }
+    });
     connect(m_diffView, &DiffView::codecChosen, this, [this](const QString& codec) {
         m_diffCodec = codec;
     });
     connect(m_diffView, &DiffView::changeStagedRequested, this,
             [this](const QString& path, int hunkIndex, const QVector<int>& lines, bool toIndex) {
-                applyStagingRequest(path, hunkIndex, lines, toIndex);
+                applyHunkRequest(path, hunkIndex, lines, toIndex ? RepoSession::HunkApply::Stage
+                                                               : RepoSession::HunkApply::Unstage);
             });
     connect(m_diffView, &DiffView::discardRequested, this,
             [this](const QString& path, int hunkIndex, const QVector<int>& lines) {
-                applyDiscardRequest(path, hunkIndex, lines);
+                applyHunkRequest(path, hunkIndex, lines, RepoSession::HunkApply::Discard);
             });
     connect(m_diffView, &DiffView::contentRequested, this, [this](const QString& path) {
         if (m_documentPending || path != m_renderedPath) {
@@ -1963,10 +2030,8 @@ void MainWindow::buildChangesPanel() {
         m_renderedContext.clear();
         renderFile(path, working, m_renderedStaged);
     });
-    connect(m_diffView, &DiffView::blameRequested, this,
-            [this](const QString& path) { showBlameFor(path); });
-    connect(m_diffView, &DiffView::commitActivated, this,
-            [this](const QString& commitId) { selectCommit(commitId); });
+    connect(m_diffView, &DiffView::blameRequested, this, &MainWindow::showBlameFor);
+    connect(m_diffView, &DiffView::commitActivated, this, &MainWindow::revealCommit);
     connect(m_diffView, &DiffView::externalDiffRequested, this,
             [this](const QString& path) { openExternalDiff(path); });
 }
@@ -2278,7 +2343,19 @@ void MainWindow::showWorkingTreeChanges() {
     if (!m_details) {
         return;
     }
-    showWorkingTreeChanges(m_session->status());
+    const auto snapshot = m_session->snapshot();
+    if (m_asyncReads && !snapshot) {
+        invalidateFileSelection();
+        m_details->setWorkingTreeLoading(true);
+        m_diffView->setLoading(true);
+        m_session->requestSnapshot();
+        return;
+    }
+    if (snapshot) {
+        showWorkingTreeChanges(snapshot->status);
+    } else {
+        showWorkingTreeChanges(m_session->status());
+    }
 }
 
 void MainWindow::showWorkingTreeChanges(const std::vector<FileChange>& changes) {
@@ -2290,9 +2367,18 @@ void MainWindow::showWorkingTreeChanges(const std::vector<FileChange>& changes) 
     m_compareMode = CompareMode::TwoDot;
     m_compareLabel.clear();
     invalidateFileSelection();
+    QScopedValueRollback navigating(m_navigating, true);
     m_details->showWorkingTree(changes);
     if (changes.empty()) {
         m_diffView->clear();
+    } else if (const auto* context = active(); context && diffPageVisible()) {
+        // A tab switch or Back can precede the snapshot that populates this list.
+        const auto& location = context->locations.at(context->position).target;
+        if (location.page == Location::Diff && location.commit.isEmpty() && location.base.isEmpty() &&
+            !location.path.isEmpty() &&
+            (location.path != m_renderedPath || location.staged != m_renderedStaged)) {
+            m_details->selectPath(location.path, location.staged);
+        }
     }
     m_details->setWorkingTreeBranch(QString::fromStdString(m_session->info().headBranch),
                                     headBranchColor());
@@ -2602,8 +2688,10 @@ void MainWindow::showCommitDetails(const QString& commitId, const CommitDetails&
         m_diffView->setLoading(false);
         return;
     }
-    m_details->showCommit(*commit, details.files, details.amendable);
-    m_details->setSignatureInfo(details.signature);
+    QScopedValueRollback navigating(m_navigating, true);
+    const auto& location = active()->locations.at(active()->position).target;
+    const QString preferred = location.commit == commitId ? location.path : QString();
+    m_details->showCommit(*commit, details.files, details.amendable, details.metadata, preferred);
     if (details.files.empty()) {
         m_diffView->clear();
     }
@@ -2670,15 +2758,35 @@ void MainWindow::applyComparison(const QString& baseId, const QString& targetId,
     m_selectedCommitId.clear();
     invalidateFileSelection();
 
-    const std::vector<ChangedFile> files =
-        mode == CompareMode::WorkingTree ? m_session->workdirChangedFilesAgainst(baseId)
-                                         : m_session->changedFilesBetween(baseId, targetId);
-    m_details->showComparison(baseId, targetId, files, label);
-    if (files.empty()) {
-        m_diffView->clear();
+    const auto read = [baseId, targetId, mode](RepoSession& session) {
+        return mode == CompareMode::WorkingTree ? session.workdirChangedFilesAgainst(baseId)
+                                                : session.changedFilesBetween(baseId, targetId);
+    };
+    const auto apply = [this, baseId, targetId, label, restoring = m_navigating,
+                        token = m_commitFilesToken](std::vector<ChangedFile> files) {
+        if (token != m_commitFilesToken) {
+            return;
+        }
+        const auto& location = active()->locations.at(active()->position).target;
+        {
+            QScopedValueRollback navigating(m_navigating, true);
+            m_details->showComparison(baseId, targetId, files, label, restoring ? location.path : QString());
+        }
+        if (files.empty()) {
+            m_diffView->clear();
+        }
+        if (!restoring) {
+            showDiffPage();
+        }
+        setStatus(QStringLiteral("Comparing %1 — %2 file(s)").arg(label).arg(files.size()));
+    };
+    if (m_asyncReads) {
+        m_details->setFilesLoading(true);
+        m_diffView->setLoading(true);
+        m_session->readAsync<std::vector<ChangedFile>>(this, read, apply);
+    } else {
+        apply(read(*m_session));
     }
-    showDiffPage();
-    setStatus(QStringLiteral("Comparing %1 — %2 file(s)").arg(label).arg(files.size()));
 }
 
 void MainWindow::restoreRenderedFileFromView() {
@@ -2714,26 +2822,27 @@ void MainWindow::restoreRenderedFileFromView() {
         });
 }
 
-void MainWindow::showBlameFor(const QString& path) {
+void MainWindow::showBlameFor(const QString& path, int lineLimit) {
     if (!m_session || !m_session->isOpen() || path.isEmpty()) {
         return;
     }
     const QString revision = !m_compareTarget.isEmpty() ? m_compareTarget : m_selectedCommitId;
+    const bool staged = m_diffView->document().staging == DiffView::Staging::Unstage;
     const auto apply = [this, path, token = m_documentToken]
                        (std::vector<BlameLine> lines) {
         if (token != m_documentToken || !m_diffView->blameView() ||
             path != m_diffView->document().path) {
             return;
         }
-        setStatus(QStringLiteral("Blame for %1 — %2 line(s)").arg(path).arg(lines.size()));
         m_diffView->setBlame(std::move(lines));
     };
+    const auto read = [path, revision, staged, lineLimit](RepoSession& session) {
+        return session.blame(path, revision, staged, lineLimit);
+    };
     if (!m_asyncReads) {
-        apply(m_session->blame(path, revision));
+        apply(read(*m_session));
     } else if (!m_documentPending) {
-        m_session->readAsync<std::vector<BlameLine>>(
-            this, [path, revision](RepoSession& session) { return session.blame(path, revision); },
-            apply);
+        m_session->readAsync<std::vector<BlameLine>>(this, read, apply);
     }
 }
 
@@ -2746,7 +2855,7 @@ void MainWindow::showFileHistory(const QString& path) {
         FileHistoryDialog dialog(path, this);
         dialog.append(m_session->fileHistory(path), true);
         if (dialog.exec() == QDialog::Accepted && !dialog.selectedCommit().isEmpty()) {
-            selectCommit(dialog.selectedCommit());
+            revealCommit(dialog.selectedCommit());
         }
         return;
     }
@@ -2758,7 +2867,7 @@ void MainWindow::showFileHistory(const QString& path) {
         dialog->setAttribute(Qt::WA_DeleteOnClose);
         connect(dialog, &QDialog::accepted, this, [this, dialog, session = QPointer<RepoSession>(m_session)] {
             if (session && session == m_session && !dialog->selectedCommit().isEmpty()) {
-                selectCommit(dialog->selectedCommit());
+                revealCommit(dialog->selectedCommit());
             }
         });
         dialog->open();
@@ -3217,12 +3326,12 @@ void MainWindow::selectCommit(const QString& commitId) {
 }
 
 void MainWindow::onCommitSelected() {
-    m_compareBase.clear();
-    m_compareTarget.clear();
     const QModelIndex current = m_commitView->currentIndex();
     if (m_commitModel->isTimelineRow(current.row())) {
         return;
     }
+    m_compareBase.clear();
+    m_compareTarget.clear();
     m_commitModel->setPathAnchorRow(current.row());
     // A working-tree row is not a commit. Selecting the current checkout's shows
     // the changes waiting to be committed; another worktree's names the checkout
@@ -3235,6 +3344,7 @@ void MainWindow::onCommitSelected() {
                           .arg(current.data(CommitModel::WipNameRole).toString()));
         }
         showWorkingTreeChanges();
+        rememberLocation();
         return;
     }
     const CommitInfo* commit = m_commitModel->commitAt(current.row());
@@ -3247,6 +3357,7 @@ void MainWindow::onCommitSelected() {
     // showCommitFiles() auto-selects the first changed file, which renders its
     // diff — do not clear the diff view afterwards.
     showCommitFiles(m_selectedCommitId);
+    rememberLocation();
 }
 
 void MainWindow::renderFile(const QString& path, bool workingTree, bool staged) {
@@ -3423,44 +3534,39 @@ void MainWindow::setDiffWrap(bool on) {
     }
 }
 
-void MainWindow::showDiffPage() {
-    if (!m_centerStack || m_centerStack->currentWidget() == m_diffView) {
-        return;
-    }
-    if (m_centerTabs) {
-        const QSignalBlocker block(m_centerTabs);
-        m_centerTabs->setCurrentIndex(0);
-    }
-    m_centerStack->setCurrentWidget(m_diffView);
-    if (m_refsVisible && m_history && !m_history->isPanelCollapsed(0)) {
-        m_foldingPanel = true;
+void MainWindow::setCenterPage(QWidget* page) {
+    const QSignalBlocker block(m_centerTabs);
+    m_centerTabs->setCurrentIndex(page == m_fileBrowser ? 1 : 0);
+    m_centerStack->setCurrentWidget(page);
+    if (page == m_diffView && m_refsVisible && !m_history->isPanelCollapsed(0)) {
+        QScopedValueRollback folding(m_foldingPanel, true);
         m_history->setPanelCollapsed(0, true);
-        m_foldingPanel = false;
         m_refsHiddenForDiff = true;
+    } else if (page != m_diffView && m_refsHiddenForDiff) {
+        QScopedValueRollback folding(m_foldingPanel, true);
+        m_history->setPanelCollapsed(0, !m_refsVisible);
+        m_refsHiddenForDiff = false;
     }
 }
 
+void MainWindow::showDiffPage() {
+    setCenterPage(m_diffView);
+    rememberLocation();
+}
+
 void MainWindow::showFilesPage() {
-    if (!m_centerStack || !m_fileBrowser) {
-        return;
-    }
-    // A file open in the diff view opens in the Files tab, where it was read from.
     const bool fromDiff = diffPageVisible() && !m_filesPath.isEmpty();
-    if (m_centerTabs) {
-        const QSignalBlocker block(m_centerTabs);
-        m_centerTabs->setCurrentIndex(1);
-    }
-    m_centerStack->setCurrentWidget(m_fileBrowser);
     if (!m_session || !m_session->isOpen()) {
         return;
     }
     const bool working = fromDiff ? m_filesWorkingTree : m_selectedCommitId.isEmpty();
     const QString revision = fromDiff ? m_filesRevision : m_selectedCommitId;
     if (working) {
-        const RepoInfo info = m_session->info();
-        m_fileBrowser->setWorkingTree(info.headBranch.empty()
-                                          ? QStringLiteral("detached HEAD")
-                                          : QString::fromStdString(info.headBranch));
+        const auto snapshot = m_session->snapshot();
+        const QString branch = snapshot ? QString::fromStdString(snapshot->info.headBranch)
+                             : m_asyncReads ? QStringLiteral("HEAD")
+                                            : QString::fromStdString(m_session->info().headBranch);
+        m_fileBrowser->setWorkingTree(branch.isEmpty() ? QStringLiteral("detached HEAD") : branch);
     } else if (!revision.isEmpty()) {
         const int row = m_commitModel->rowForCommit(revision);
         const CommitInfo* commit = row >= 0 ? m_commitModel->commitAt(row) : nullptr;
@@ -3470,27 +3576,16 @@ void MainWindow::showFilesPage() {
                                                 QString::fromStdString(commit->summary))
                                           : revision.left(8));
     }
-    if (fromDiff) {
+    if (fromDiff && revision == m_fileBrowser->revision()) {
         m_fileBrowser->openFile(m_filesPath);
     }
+    setCenterPage(m_fileBrowser);
+    rememberLocation();
 }
 
 void MainWindow::showGraphPage() {
-    if (!m_centerStack) {
-        return;
-    }
-    if (m_centerTabs) {
-        const QSignalBlocker block(m_centerTabs);
-        m_centerTabs->setCurrentIndex(0);
-    }
-    m_centerStack->setCurrentWidget(m_commitView);
-    if (m_refsHiddenForDiff) {
-        // Only undo what the diff did: a rail the reader hid stays hidden.
-        m_foldingPanel = true;
-        m_history->setPanelCollapsed(0, !m_refsVisible);
-        m_foldingPanel = false;
-        m_refsHiddenForDiff = false;
-    }
+    setCenterPage(m_commitView);
+    rememberLocation();
 }
 
 bool MainWindow::diffPageVisible() const {
@@ -3517,6 +3612,150 @@ void MainWindow::setRefsPanelVisible(bool visible) {
     }
 }
 
+bool MainWindow::eventFilter(QObject* object, QEvent* event) {
+    if (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonDblClick ||
+        event->type() == QEvent::MouseButtonRelease) {
+        const auto button = static_cast<QMouseEvent*>(event)->button();
+        if (button == Qt::BackButton || button == Qt::ForwardButton) {
+            const auto* widget = qobject_cast<QWidget*>(object);
+            if (widget && widget->window() == this && m_stack->currentIndex() == kHistoryPage) {
+                if (event->type() != QEvent::MouseButtonRelease) {
+                    navigate(button == Qt::BackButton ? -1 : 1);
+                }
+                event->accept();
+                return true;
+            }
+        }
+    }
+    return QMainWindow::eventFilter(object, event);
+}
+
+void MainWindow::rememberLocation() {
+    auto* context = active();
+    if (m_navigating || !context || !context->opened) {
+        return;
+    }
+    Location location;
+    DiffView* diff = nullptr;
+    location.commit = m_selectedCommitId;
+    if (!m_compareBase.isEmpty()) {
+        location.base = m_compareBase;
+        location.target = m_compareTarget;
+        location.label = m_compareLabel;
+        location.comparison = m_compareMode;
+    }
+    if (diffPageVisible()) {
+        location.page = Location::Diff;
+        location.path = m_renderedPath;
+        location.staged = m_renderedStaged;
+        diff = m_diffView;
+    } else if (m_centerStack->currentWidget() == m_fileBrowser) {
+        location.page = Location::Files;
+        location.file = m_fileBrowser->location();
+        if (!location.file.change.isEmpty()) {
+            diff = m_fileBrowser->changesView();
+        }
+    }
+
+    if (diff) {
+        location.mode = diff->mode();
+    }
+    auto& history = context->locations;
+    if (history.at(context->position).target == location) {
+        return;
+    }
+    m_revealTarget.clear();
+    context->pendingPosition = -1;
+    history.resize(context->position + 1);
+    if (history.size() >= 256) {
+        history.removeFirst();
+    }
+    DiffView::Position reading;
+    if (diff && !diff->loading()) {
+        reading = diff->position();
+    } else if (location.page == Location::Files && !diff) {
+        reading.scroll = m_fileBrowser->editor()->verticalScrollBar()->value();
+    }
+    history.push_back({std::move(location), std::move(reading)});
+    context->position = history.size() - 1;
+}
+
+void MainWindow::navigate(int delta) {
+    auto* context = active();
+    if (!context || !context->opened || m_navigating) {
+        return;
+    }
+    const int position = (context->pendingPosition >= 0 ? context->pendingPosition : context->position) + delta;
+    if (position < 0 || position >= context->locations.size()) {
+        return;
+    }
+    m_revealTarget.clear();
+    context->pendingPosition = -1;
+    if (position == context->position) {
+        return;
+    }
+    const auto& target = context->locations.at(position).target;
+    if (!target.commit.isEmpty() && m_commitModel->rowForCommit(target.commit) < 0) {
+        context->pendingPosition = position;
+        m_revealTarget = target.commit;
+        m_revealPages = 0;
+        tryRevealCommit();
+        return;
+    }
+    restoreLocation(position);
+}
+
+void MainWindow::restoreLocation(int index) {
+    QScopedValueRollback navigating(m_navigating, true);
+    auto* context = active();
+    const auto visit = context->locations.at(index);
+    const auto& target = visit.target;
+    if (target.page == Location::Files && !m_fileBrowser->restore(target.file, visit.reading.scroll)) {
+        return;
+    }
+    context->position = index;
+    if (!target.base.isEmpty()) {
+        if (target.base != m_compareBase || target.target != m_compareTarget ||
+            target.comparison != m_compareMode) {
+            applyComparison(target.base, target.target, target.comparison, target.label);
+        }
+    } else if (m_selectedCommitId != target.commit || !m_compareBase.isEmpty()) {
+        const int row = target.commit.isEmpty() ? m_commitModel->wipRow()
+                                                : m_commitModel->rowForCommit(target.commit);
+        if (row >= 0) {
+            selectCommitRow(row);
+        } else {
+            m_commitView->selectionModel()->clear();
+        }
+        if (m_selectedCommitId != target.commit || !m_compareBase.isEmpty()) {
+            onCommitSelected();
+        }
+    }
+    switch (target.page) {
+    case Location::Graph:
+        showGraphPage();
+        centerCommitRow(m_commitView->currentIndex().row());
+        break;
+    case Location::Diff:
+        if (!target.path.isEmpty() && !m_details->filesLoading()) {
+            m_details->selectPath(target.path, target.staged);
+        }
+        m_diffView->setMode(target.mode);
+        showDiffPage();
+        m_diffView->restorePosition(visit.reading);
+        break;
+    case Location::Files:
+        if (!target.file.change.isEmpty()) {
+            m_fileBrowser->changesView()->setMode(target.mode);
+            if (m_fileBrowser->showingChanges()) {
+                m_fileBrowser->changesView()->restorePosition(visit.reading);
+            }
+        }
+        setCenterPage(m_fileBrowser);
+        break;
+    }
+}
+
 bool MainWindow::event(QEvent* event) {
     if (event->type() == QEvent::WindowActivate) {
         refreshIfRepositoryChanged();
@@ -3525,6 +3764,10 @@ bool MainWindow::event(QEvent* event) {
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
+    if (!m_fileBrowser->confirmLeave()) {
+        event->ignore();
+        return;
+    }
     // The tab set is saved here as well as on every change: a session opened with a
     // repository path starts before the window is visible, and the per-change save
     // skips a hidden window.
@@ -3901,70 +4144,34 @@ void MainWindow::runNextWrite() {
         [finish](Outcome outcome) { finish(outcome.ok, outcome.error); });
 }
 
-void MainWindow::applyStagingRequest(const QString& path, int hunkIndex, const QVector<int>& lines,
-                                     bool toIndex) {
-    if (!m_session->isOpen() || path.isEmpty()) {
+void MainWindow::applyHunkRequest(const QString& path, int hunkIndex, const QVector<int>& lines,
+                                  RepoSession::HunkApply what) {
+    const auto& doc = m_diffView->document();
+    if (!m_session->isOpen() || path.isEmpty() || path != doc.path || m_diffView->loading() ||
+        hunkIndex < 0 || hunkIndex >= static_cast<int>(doc.diff.hunks.size())) {
         return;
     }
-    queueWrite(
-        QStringLiteral("Cannot move the change"),
-        [path, hunkIndex, lines, toIndex](RepoSession& session, QString* error) {
-            return applyHunkTo(session, path, hunkIndex, lines,
-                               toIndex ? RepoSession::HunkApply::Stage
-                                       : RepoSession::HunkApply::Unstage,
-                               error);
+    const bool discard = what == RepoSession::HunkApply::Discard;
+    if (discard) {
+        const auto token = m_documentToken;
+        const QString unit = lines.isEmpty() ? QStringLiteral("hunk") : QStringLiteral("line");
+        if (!askYes(QStringLiteral("Discard change"),
+                    QStringLiteral("Throw away this %1 of the change in %2?\n\nIt was never "
+                                   "committed, so it cannot be recovered.").arg(unit, path)) ||
+            token != m_documentToken) {
+            return;
+        }
+    }
+
+    // The queued write can outlive the displayed file, even when both edits span the same lines.
+    auto shown = std::make_shared<const DiffHunk>(doc.diff.hunks[hunkIndex]);
+    queueWrite(discard ? QStringLiteral("Cannot discard the change") : QStringLiteral("Cannot move the change"),
+        [path, hunkIndex, lines, what, shown](RepoSession& session, QString* error) {
+            return session.applyHunkSelection(path, hunkIndex, lines, what, *shown, error);
         },
-        // Stay on the file. After a stage it still belongs to Unstaged while it has
-        // anything left; after an unstage it belongs to Staged.
-        [this, path, toIndex](bool ok) {
-            if (ok) {
-                revealFileAfterRefresh(path, !toIndex);
-            }
-        });
-}
-
-bool MainWindow::applyHunkTo(RepoSession& session, const QString& path, int hunkIndex,
-                             const QVector<int>& lines, RepoSession::HunkApply what,
-                             QString* error) {
-    // The anchor the reader saw. The session re-derives the diff and refuses when
-    // this hunk is no longer the one on screen, so a click cannot stage the wrong
-    // change after the file moved underneath it.
-    const FileDiff diff = what == RepoSession::HunkApply::Unstage
-                              ? session.stagedFileDiff(path)
-                              : session.workdirFileDiff(path);
-    if (hunkIndex < 0 || static_cast<std::size_t>(hunkIndex) >= diff.hunks.size()) {
-        return true;
-    }
-    const DiffHunk& hunk = diff.hunks[static_cast<std::size_t>(hunkIndex)];
-    const RepoSession::HunkAnchor anchor{hunk.oldStart, hunk.oldLines, hunk.newStart,
-                                         hunk.newLines};
-    return session.applyHunkSelection(path, hunkIndex, lines, what, anchor, error);
-}
-
-void MainWindow::applyDiscardRequest(const QString& path, int hunkIndex,
-                                     const QVector<int>& lines) {
-    if (!m_session->isOpen() || path.isEmpty()) {
-        return;
-    }
-    const QString what = lines.isEmpty() ? QStringLiteral("hunk") : QStringLiteral("line");
-    // Content that was never committed is not in the operation log, so a discard
-    // cannot be undone. Ask once, plainly.
-    if (!askYes(QStringLiteral("Discard change"),
-                QStringLiteral("Throw away this %1 of the change in %2?\n\nIt was never "
-                               "committed, so it cannot be recovered.")
-                    .arg(what, path))) {
-        return;
-    }
-
-    queueWrite(
-        QStringLiteral("Cannot discard the change"),
-        [path, hunkIndex, lines](RepoSession& session, QString* error) {
-            return applyHunkTo(session, path, hunkIndex, lines, RepoSession::HunkApply::Discard,
-                               error);
-        },
-        [this, path](bool ok) {
-            if (ok) {
-                revealFileAfterRefresh(path, false);
+        [this, path, what](bool ok) {
+            if (ok && m_details->showingWorkingTree() && m_renderedPath == path) {
+                revealFileAfterRefresh(path, what == RepoSession::HunkApply::Unstage);
             }
         });
 }
@@ -4502,6 +4709,7 @@ void MainWindow::buildCommands() {
                 return;
             }
             m_diffView->setBlameView(!m_diffView->blameView());
+            showDiffPage();
         });
     add(QStringLiteral("history.file-history"),
         QStringLiteral("File History of the Viewed File"), QStringLiteral("History"), {}, {},
@@ -4835,8 +5043,6 @@ QStringList MainWindow::stageLineForDiagnostics(const QString& path, int hunkInd
         return report;
     }
     const DiffHunk& hunk = diff.hunks[static_cast<std::size_t>(hunkIndex)];
-    const RepoSession::HunkAnchor anchor{hunk.oldStart, hunk.oldLines, hunk.newStart,
-                                         hunk.newLines};
     QVector<int> lines;
     if (lineIndex >= 0) {
         lines.push_back(lineIndex);
@@ -4844,7 +5050,7 @@ QStringList MainWindow::stageLineForDiagnostics(const QString& path, int hunkInd
     QString error;
     const RepoSession::HunkApply what = unstage ? RepoSession::HunkApply::Unstage
                                                 : RepoSession::HunkApply::Stage;
-    const bool ok = m_session->applyHunkSelection(path, hunkIndex, lines, what, anchor, &error);
+    const bool ok = m_session->applyHunkSelection(path, hunkIndex, lines, what, hunk, &error);
     if (ok) {
         report << QStringLiteral("moved %1 %2 of %3")
                       .arg(lines.isEmpty() ? QStringLiteral("hunk") : QStringLiteral("line"))
@@ -4873,15 +5079,13 @@ QStringList MainWindow::discardHunkForDiagnostics(const QString& path, int hunkI
         return report;
     }
     const DiffHunk& hunk = diff.hunks[static_cast<std::size_t>(hunkIndex)];
-    const RepoSession::HunkAnchor anchor{hunk.oldStart, hunk.oldLines, hunk.newStart,
-                                         hunk.newLines};
     QVector<int> lines;
     if (lineIndex >= 0) {
         lines.push_back(lineIndex);
     }
     QString error;
     if (!m_session->applyHunkSelection(path, hunkIndex, lines, RepoSession::HunkApply::Discard,
-                                       anchor, &error)) {
+                                       hunk, &error)) {
         report << QStringLiteral("failed: %1").arg(error);
         return report;
     }
@@ -9313,6 +9517,7 @@ void MainWindow::applyAppearance() {
     if (m_diffView) {
         m_diffView->refreshTheme();
     }
+    m_fileBrowser->refreshTheme();
     // The reference tree bakes a glyph icon per row, so the rows are rebuilt.
     if (m_session && m_session->isOpen()) {
         refreshPanels();
@@ -9703,6 +9908,7 @@ void MainWindow::revealCommit(const QString& oid) {
     if (oid.isEmpty() || !m_commitModel) {
         return;
     }
+    active()->pendingPosition = -1;
     m_revealTarget = oid;
     m_revealPages = 0;
     tryRevealCommit();
@@ -9714,11 +9920,20 @@ void MainWindow::tryRevealCommit() {
     }
     const int row = m_commitModel->rowForCommit(m_revealTarget);
     if (row >= 0) {
-        showGraphPage();
+        const QString found = std::exchange(m_revealTarget, {});
+        const int position = std::exchange(active()->pendingPosition, -1);
+        if (position >= 0) {
+            restoreLocation(position);
+            return;
+        }
+        setCenterPage(m_commitView);
         selectCommitRow(row);
+        if (m_selectedCommitId != found) {
+            onCommitSelected();
+        }
         centerCommitRow(row);
-        setStatus(QStringLiteral("Found %1.").arg(m_revealTarget.left(8)));
-        m_revealTarget.clear();
+        rememberLocation();
+        setStatus(QStringLiteral("Found %1.").arg(found.left(8)));
         return;
     }
     // A page in flight makes canLoadMore() false without meaning "no more"; only a
@@ -9734,6 +9949,7 @@ void MainWindow::tryRevealCommit() {
             QStringLiteral("Commit %1 is not in the loaded history — a branch filter may hide it.")
                 .arg(m_revealTarget.left(8)));
         m_revealTarget.clear();
+        active()->pendingPosition = -1;
         return;
     }
     m_commitModel->fetchMore(QModelIndex());

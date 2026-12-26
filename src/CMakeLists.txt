@@ -125,6 +125,8 @@ target_compile_definitions(gmc_update PRIVATE
 add_library(gmc_ui STATIC
     ui/avatar_store.cpp
     ui/avatar_store.h
+    ui/diff_pane.cpp
+    ui/diff_pane.h
     ui/diff_view.cpp
     ui/diff_view.h
     ui/diff_minimap.cpp
