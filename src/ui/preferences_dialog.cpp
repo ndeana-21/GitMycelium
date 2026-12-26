@@ -22,18 +22,11 @@
 namespace gk {
 
 PreferencesDialog::PreferencesDialog(const QString& repositoryPath, const QStringList& remoteNames,
-                                     const RererePreferences& rerere, const QList<KeymapRow>& keymapRows,
-                                     const QStringList& reservedShortcuts,
-                                     const ExternalToolsPreferences& externalTools,
-                                     const SigningPreferences& signing, QWidget* parent)
+                                     const QList<KeymapRow>& keymapRows,
+                                     const QStringList& reservedShortcuts, QWidget* parent)
     : QDialog(parent),
       m_repositoryPath(repositoryPath),
       m_remoteNames(remoteNames),
-      m_rerere(rerere),
-      m_rerereEnabled(rerere.enabled),
-      m_rerereAutoupdate(rerere.autoupdate),
-      m_externalTools(externalTools),
-      m_signing(signing),
       m_keymapRows(keymapRows),
       m_reservedShortcuts(reservedShortcuts) {
     setWindowTitle(QStringLiteral("Preferences"));
@@ -42,24 +35,34 @@ PreferencesDialog::PreferencesDialog(const QString& repositoryPath, const QStrin
 
     auto* tabs = new QTabWidget(this);
     tabs->addTab(buildAppearancePage(), QStringLiteral("Appearance"));
-    const int graphTab = tabs->addTab(buildGraphPage(), QStringLiteral("Graph"));
+    tabs->addTab(buildGraphPage(), QStringLiteral("Graph"));
     const int conflictsTab = tabs->addTab(buildConflictsPage(), QStringLiteral("Conflicts"));
     const int repositoryTab = tabs->addTab(buildRepositoryPage(), QStringLiteral("Repository"));
-    const int signingTab = tabs->addTab(buildSigningPage(), QStringLiteral("Git"));
-    const int toolsTab = tabs->addTab(buildToolsPage(), QStringLiteral("Tools"));
+    m_signingPage = buildSigningPage();
+    m_toolsPage = buildToolsPage();
+    const int signingTab = tabs->addTab(m_signingPage, QStringLiteral("Git"));
+    const int toolsTab = tabs->addTab(m_toolsPage, QStringLiteral("Tools"));
     const int keymapTab = tabs->addTab(buildKeymapPage(), QStringLiteral("Keymap"));
-    (void)graphTab;
-    (void)keymapTab;
+
+    m_signingPage->setEnabled(false);
+    m_toolsPage->setEnabled(false);
+    connect(tabs, &QTabWidget::currentChanged, this, [=, this](int index) {
+        if (index == keymapTab && m_keymapEditors.isEmpty()) {
+            populateKeymap();
+        }
+        if (index == conflictsTab || index == signingTab || index == toolsTab) {
+            emit gitPreferencesRequested();
+        }
+        if (index == toolsTab) {
+            emit toolSuggestionsRequested();
+        }
+    });
 
     if (m_repositoryPath.isEmpty()) {
-        tabs->setTabEnabled(conflictsTab, false);
-        tabs->setTabToolTip(conflictsTab, QStringLiteral("Open a repository to change these"));
-        tabs->setTabEnabled(repositoryTab, false);
-        tabs->setTabToolTip(repositoryTab, QStringLiteral("Open a repository to change these"));
-        tabs->setTabEnabled(signingTab, false);
-        tabs->setTabToolTip(signingTab, QStringLiteral("Open a repository to change these"));
-        tabs->setTabEnabled(toolsTab, false);
-        tabs->setTabToolTip(toolsTab, QStringLiteral("Open a repository to change these"));
+        for (const int index : {conflictsTab, repositoryTab, signingTab, toolsTab}) {
+            tabs->setTabEnabled(index, false);
+            tabs->setTabToolTip(index, QStringLiteral("Open a repository to change these"));
+        }
     }
 
     auto* buttons =
@@ -177,7 +180,7 @@ QWidget* PreferencesDialog::buildGraphPage() {
 }
 
 QWidget* PreferencesDialog::buildConflictsPage() {
-    auto* store = new SettingsStore(m_repositoryPath);
+    const SettingsStore store(m_repositoryPath);
     auto* page = new QWidget(this);
     auto* layout = new QVBoxLayout(page);
 
@@ -185,41 +188,27 @@ QWidget* PreferencesDialog::buildConflictsPage() {
     m_preflightBox->setObjectName(QStringLiteral("preflight"));
     m_preflightBox->setToolTip(QStringLiteral(
         "Predict a merge with git merge-tree and warn before the working tree is touched."));
-    m_preflightBox->setChecked(store->boolValue(store->repositoryKey(QStringLiteral("preflight")),
-                                                false));
+    m_preflightBox->setChecked(store.boolValue(store.repositoryKey(QStringLiteral("preflight"))));
     layout->addWidget(m_preflightBox);
 
     layout->addSpacing(8);
     m_rerereBox = new QCheckBox(QStringLiteral("Remember conflict resolutions (rerere)"), page);
     m_rerereBox->setObjectName(QStringLiteral("rerereEnabled"));
-    m_rerereBox->setEnabled(m_rerere.available);
-    m_rerereBox->setChecked(m_rerereEnabled);
+    m_rerereBox->setEnabled(false);
     layout->addWidget(m_rerereBox);
 
     m_rerereAutoupdateBox = new QCheckBox(QStringLiteral("  …and stage them automatically"), page);
     m_rerereAutoupdateBox->setObjectName(QStringLiteral("rerereAutoupdate"));
-    m_rerereAutoupdateBox->setEnabled(m_rerere.available && m_rerereEnabled);
-    m_rerereAutoupdateBox->setChecked(m_rerereAutoupdate);
+    m_rerereAutoupdateBox->setEnabled(false);
     layout->addWidget(m_rerereAutoupdateBox);
+    connect(m_rerereBox, &QCheckBox::toggled, m_rerereAutoupdateBox, &QWidget::setEnabled);
 
-    connect(m_rerereBox, &QCheckBox::toggled, this, [this](bool on) {
-        m_rerereEnabled = on;
-        m_rerereAutoupdateBox->setEnabled(on);
-    });
-    connect(m_rerereAutoupdateBox, &QCheckBox::toggled, this,
-            [this](bool on) { m_rerereAutoupdate = on; });
-
-    if (!m_rerere.available) {
-        auto* hint = new QLabel(QStringLiteral("Open a repository to change these."), page);
-        hint->setEnabled(false);
-        layout->addWidget(hint);
-    }
     layout->addStretch(1);
     return page;
 }
 
 QWidget* PreferencesDialog::buildRepositoryPage() {
-    auto* store = new SettingsStore(m_repositoryPath);
+    const SettingsStore store(m_repositoryPath);
     auto* page = new QWidget(this);
     auto* layout = new QVBoxLayout(page);
 
@@ -227,10 +216,11 @@ QWidget* PreferencesDialog::buildRepositoryPage() {
     auto* fetchLayout = new QVBoxLayout(fetchBox);
     m_autoFetchBox = new QCheckBox(QStringLiteral("Fetch every 5 minutes"), fetchBox);
     m_autoFetchBox->setObjectName(QStringLiteral("autoFetchEnabled"));
+    const QString fetchKey = store.repositoryKey(QStringLiteral("autofetch"));
+    m_autoFetchBox->setChecked(store.boolValue(fetchKey + QStringLiteral("/enabled")));
     fetchLayout->addWidget(m_autoFetchBox);
 
-    const QStringList watched =
-        store->listValue(store->repositoryKey(QStringLiteral("autofetch")) + QStringLiteral("/remotes"));
+    const QStringList watched = store.listValue(fetchKey + QStringLiteral("/remotes"));
     const bool watchAll = watched.isEmpty();
     m_autoFetchAllBox = new QCheckBox(QStringLiteral("Watch every remote"), fetchBox);
     m_autoFetchAllBox->setObjectName(QStringLiteral("autoFetchAll"));
@@ -258,16 +248,13 @@ QWidget* PreferencesDialog::buildRepositoryPage() {
     m_submoduleBox = new QCheckBox(
         QStringLiteral("Update after fetch, checkout or a finished merge"), submoduleBox);
     m_submoduleBox->setObjectName(QStringLiteral("submoduleAutoupdate"));
-    m_submoduleBox->setChecked(
-        store->boolValue(store->repositoryKey(QStringLiteral("submodules")) + QStringLiteral("/enabled"),
-                         false));
+    const QString submoduleKey = store.repositoryKey(QStringLiteral("submodules"));
+    m_submoduleBox->setChecked(store.boolValue(submoduleKey + QStringLiteral("/enabled")));
     submoduleLayout->addWidget(m_submoduleBox);
     m_submoduleRemoteBox =
         new QCheckBox(QStringLiteral("  …tracking the submodule's remote branch"), submoduleBox);
     m_submoduleRemoteBox->setObjectName(QStringLiteral("submoduleAutoupdateRemote"));
-    m_submoduleRemoteBox->setChecked(
-        store->boolValue(store->repositoryKey(QStringLiteral("submodules")) + QStringLiteral("/remote"),
-                         false));
+    m_submoduleRemoteBox->setChecked(store.boolValue(submoduleKey + QStringLiteral("/remote")));
     submoduleLayout->addWidget(m_submoduleRemoteBox);
     layout->addWidget(submoduleBox);
 
@@ -296,12 +283,11 @@ QWidget* PreferencesDialog::buildSigningPage() {
 
     m_signCommitBox = new QCheckBox(QStringLiteral("Sign commits by default"), page);
     m_signCommitBox->setObjectName(QStringLiteral("signCommits"));
-    m_signCommitBox->setChecked(m_signing.sign);
     layout->addWidget(m_signCommitBox);
 
     auto* form = new QFormLayout;
 
-    m_signingKeyEdit = new QLineEdit(m_signing.signingKey, page);
+    m_signingKeyEdit = new QLineEdit(page);
     m_signingKeyEdit->setObjectName(QStringLiteral("signingKey"));
     m_signingKeyEdit->setPlaceholderText(QStringLiteral("key id, fingerprint or key file"));
     form->addRow(QStringLiteral("Signing key (user.signingkey)"), m_signingKeyEdit);
@@ -311,11 +297,9 @@ QWidget* PreferencesDialog::buildSigningPage() {
     m_signingFormatBox->addItem(QStringLiteral("git default"), QString());
     m_signingFormatBox->addItem(QStringLiteral("OpenPGP"), QStringLiteral("openpgp"));
     m_signingFormatBox->addItem(QStringLiteral("SSH"), QStringLiteral("ssh"));
-    const int formatIndex = m_signingFormatBox->findData(m_signing.format);
-    m_signingFormatBox->setCurrentIndex(formatIndex >= 0 ? formatIndex : 0);
     form->addRow(QStringLiteral("Format (gpg.format)"), m_signingFormatBox);
 
-    m_gpgProgramEdit = new QLineEdit(m_signing.gpgProgram, page);
+    m_gpgProgramEdit = new QLineEdit(page);
     m_gpgProgramEdit->setObjectName(QStringLiteral("gpgProgram"));
     m_gpgProgramEdit->setPlaceholderText(QStringLiteral("gpg"));
     form->addRow(QStringLiteral("GPG program (gpg.program)"), m_gpgProgramEdit);
@@ -344,65 +328,69 @@ QWidget* PreferencesDialog::buildToolsPage() {
     m_diffToolBox->setObjectName(QStringLiteral("diffTool"));
     m_diffToolBox->setEditable(true);
     m_diffToolBox->addItem(QStringLiteral("git default"), QString());
-    for (const QString& name : m_externalTools.diffTools) {
-        m_diffToolBox->addItem(name, name);
-    }
-    if (m_externalTools.diffTool.isEmpty()) {
-        m_diffToolBox->setCurrentIndex(0);
-    } else {
-        m_diffToolBox->setCurrentText(m_externalTools.diffTool);
-    }
     form->addRow(QStringLiteral("Diff tool (diff.tool)"), m_diffToolBox);
 
     m_mergeToolBox = new QComboBox(page);
     m_mergeToolBox->setObjectName(QStringLiteral("mergeTool"));
     m_mergeToolBox->setEditable(true);
     m_mergeToolBox->addItem(QStringLiteral("git default"), QString());
-    for (const QString& name : m_externalTools.mergeTools) {
-        m_mergeToolBox->addItem(name, name);
-    }
-    if (m_externalTools.mergeTool.isEmpty()) {
-        m_mergeToolBox->setCurrentIndex(0);
-    } else {
-        m_mergeToolBox->setCurrentText(m_externalTools.mergeTool);
-    }
     form->addRow(QStringLiteral("Merge tool (merge.tool)"), m_mergeToolBox);
 
     layout->addLayout(form);
+    m_toolStatus = new QLabel(QStringLiteral("Looking for available tools…"), page);
+    m_toolStatus->setEnabled(false);
+    layout->addWidget(m_toolStatus);
     layout->addStretch(1);
     return page;
 }
 
-QString PreferencesDialog::diffTool() const {
-    if (!m_diffToolBox) {
-        return {};
+void PreferencesDialog::setGitPreferences(const GitPreferences& preferences) {
+    m_rerereBox->setChecked(preferences.rerere);
+    m_rerereBox->setEnabled(true);
+    m_rerereAutoupdateBox->setChecked(preferences.rerereAutoupdate);
+    m_signCommitBox->setChecked(preferences.sign);
+    m_signingKeyEdit->setText(preferences.signingKey);
+    if (m_signingFormatBox->findData(preferences.format) < 0) {
+        m_signingFormatBox->addItem(preferences.format, preferences.format);
     }
-    const QString text = m_diffToolBox->currentText().trimmed();
-    return text == QStringLiteral("git default") ? QString() : text;
-}
-
-QString PreferencesDialog::mergeTool() const {
-    if (!m_mergeToolBox) {
-        return {};
+    m_signingFormatBox->setCurrentIndex(m_signingFormatBox->findData(preferences.format));
+    m_gpgProgramEdit->setText(preferences.gpgProgram);
+    if (!preferences.diffTool.isEmpty()) {
+        m_diffToolBox->setCurrentText(preferences.diffTool);
     }
-    const QString text = m_mergeToolBox->currentText().trimmed();
-    return text == QStringLiteral("git default") ? QString() : text;
+    if (!preferences.mergeTool.isEmpty()) {
+        m_mergeToolBox->setCurrentText(preferences.mergeTool);
+    }
+    m_signingPage->setEnabled(true);
+    m_toolsPage->setEnabled(true);
 }
 
-bool PreferencesDialog::signCommits() const {
-    return m_signCommitBox && m_signCommitBox->isChecked();
+GitPreferences PreferencesDialog::gitPreferences() const {
+    const auto tool = [](const QComboBox* box) {
+        const QString text = box->currentText().trimmed();
+        return text == QStringLiteral("git default") ? QString() : text;
+    };
+    GitPreferences values;
+    values.rerere = m_rerereBox->isChecked();
+    values.rerereAutoupdate = m_rerereAutoupdateBox->isChecked();
+    values.sign = m_signCommitBox->isChecked();
+    values.signingKey = m_signingKeyEdit->text().trimmed();
+    values.format = m_signingFormatBox->currentData().toString();
+    values.gpgProgram = m_gpgProgramEdit->text().trimmed();
+    values.diffTool = tool(m_diffToolBox);
+    values.mergeTool = tool(m_mergeToolBox);
+    return values;
 }
 
-QString PreferencesDialog::signingKey() const {
-    return m_signingKeyEdit ? m_signingKeyEdit->text().trimmed() : QString();
-}
-
-QString PreferencesDialog::signingFormat() const {
-    return m_signingFormatBox ? m_signingFormatBox->currentData().toString() : QString();
-}
-
-QString PreferencesDialog::gpgProgram() const {
-    return m_gpgProgramEdit ? m_gpgProgramEdit->text().trimmed() : QString();
+void PreferencesDialog::setToolSuggestions(bool merge, const std::vector<QString>& names) {
+    // Append only: the user may have started typing while git was looking for tools.
+    QComboBox* box = merge ? m_mergeToolBox : m_diffToolBox;
+    for (const QString& name : names) {
+        box->addItem(name, name);
+    }
+    if (--m_pendingSuggestions == 0) {
+        m_toolStatus->hide();
+    }
 }
 
 QWidget* PreferencesDialog::buildKeymapPage() {
@@ -424,7 +412,11 @@ QWidget* PreferencesDialog::buildKeymapPage() {
     m_keymapTree->setUniformRowHeights(true);
     m_keymapTree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
     m_keymapTree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    layout->addWidget(m_keymapTree, 1);
+    return page;
+}
 
+void PreferencesDialog::populateKeymap() {
     for (const KeymapRow& row : m_keymapRows) {
         auto* item = new QTreeWidgetItem(m_keymapTree);
         item->setText(0, row.category.isEmpty()
@@ -437,8 +429,6 @@ QWidget* PreferencesDialog::buildKeymapPage() {
         m_keymapTree->setItemWidget(item, 1, edit);
         m_keymapEditors.append(edit);
     }
-    layout->addWidget(m_keymapTree, 1);
-    return page;
 }
 
 QString PreferencesDialog::keymapProblem() {

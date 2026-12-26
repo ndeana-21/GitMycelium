@@ -6,9 +6,12 @@
 #include <QString>
 #include <QStringList>
 
+#include <vector>
+
 class QCheckBox;
 class QComboBox;
 class QKeySequenceEdit;
+class QLabel;
 class QLineEdit;
 class QListWidget;
 class QSpinBox;
@@ -16,13 +19,18 @@ class QTreeWidget;
 
 namespace gk {
 
-/// rerere's state as the dialog found it. rerere lives in the git config rather
-/// than in `QSettings`, so the dialog only reports the reader's choice and the
-/// window applies it through the session afterwards.
-struct RererePreferences {
-    bool available = false;
-    bool enabled = false;
-    bool autoupdate = false;
+/// Git-backed values arrive together. Tool suggestions can arrive later.
+struct GitPreferences {
+    bool rerere = false;
+    bool rerereAutoupdate = false;
+    bool sign = false;
+    QString signingKey;
+    QString format;
+    QString gpgProgram;
+    QString diffTool;
+    QString mergeTool;
+
+    bool operator==(const GitPreferences&) const = default;
 };
 
 /// One bindable command in the Keymap page: what to call it, the sequence it ships
@@ -36,22 +44,6 @@ struct KeymapRow {
     QKeySequence sequence;
 };
 
-struct ExternalToolsPreferences {
-    bool available = false;
-    QString diffTool;
-    QString mergeTool;
-    QStringList diffTools;
-    QStringList mergeTools;
-};
-
-struct SigningPreferences {
-    bool available = false;
-    bool sign = false;
-    QString signingKey;
-    QString format; ///< "openpgp", "ssh", or empty for git's default
-    QString gpgProgram;
-};
-
 /// Settings that outlive one operation: which way the window looks and what it
 /// does without asking. Values are read from `QSettings` when the dialog opens
 /// and written back on accept; the window re-reads and applies them afterwards,
@@ -63,19 +55,13 @@ class PreferencesDialog : public QDialog {
 
 public:
     PreferencesDialog(const QString& repositoryPath, const QStringList& remoteNames,
-                      const RererePreferences& rerere, const QList<KeymapRow>& keymapRows = {},
-                      const QStringList& reservedShortcuts = {},
-                      const ExternalToolsPreferences& externalTools = {},
-                      const SigningPreferences& signing = {}, QWidget* parent = nullptr);
+                      const QList<KeymapRow>& keymapRows = {},
+                      const QStringList& reservedShortcuts = {}, QWidget* parent = nullptr);
 
-    bool rerereEnabled() const { return m_rerereEnabled; }
-    bool rerereAutoupdate() const { return m_rerereAutoupdate; }
-    QString diffTool() const;
-    QString mergeTool() const;
-    bool signCommits() const;
-    QString signingKey() const;
-    QString signingFormat() const;
-    QString gpgProgram() const;
+    void setGitPreferences(const GitPreferences& preferences);
+    GitPreferences gitPreferences() const;
+    void setToolSuggestions(bool merge, const std::vector<QString>& names);
+
     /// The keymap rows with their edited sequences. The window compares each to its
     /// default and stores an override only where it differs.
     QList<KeymapRow> keymapRows() const { return m_keymapRows; }
@@ -89,6 +75,10 @@ public:
     /// so the check can be asserted without a modal dialog standing in the way.
     QString keymapProblem();
 
+signals:
+    void gitPreferencesRequested();
+    void toolSuggestionsRequested();
+
 private:
     QWidget* buildAppearancePage();
     QWidget* buildGraphPage();
@@ -97,15 +87,15 @@ private:
     QWidget* buildSigningPage();
     QWidget* buildToolsPage();
     QWidget* buildKeymapPage();
+    void populateKeymap();
     void save();
 
     QString m_repositoryPath;
     QStringList m_remoteNames;
-    RererePreferences m_rerere;
-    bool m_rerereEnabled = false;
-    bool m_rerereAutoupdate = false;
-    ExternalToolsPreferences m_externalTools;
-    SigningPreferences m_signing;
+    QWidget* m_signingPage = nullptr;
+    QWidget* m_toolsPage = nullptr;
+    QLabel* m_toolStatus = nullptr;
+    int m_pendingSuggestions = 2;
 
     QCheckBox* m_animateBox = nullptr;
     QCheckBox* m_foldMergedBox = nullptr;

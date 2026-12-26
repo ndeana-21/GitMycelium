@@ -7,6 +7,7 @@
 #include <QKeySequenceEdit>
 #include <QSettings>
 #include <QShortcut>
+#include <QTabWidget>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -130,8 +131,14 @@ void KeymapTest::theDialogRefusesAConflict() {
     rows.append({QStringLiteral("a.two"), QStringLiteral("Two"), QStringLiteral("Test"),
                  QKeySequence(QStringLiteral("Ctrl+2")), QKeySequence(QStringLiteral("Ctrl+2"))});
 
-    PreferencesDialog dialog(QString(), {}, RererePreferences{}, rows,
-                             {QStringLiteral("Ctrl+P")});
+    PreferencesDialog dialog(QString(), {}, rows, {QStringLiteral("Ctrl+P")});
+    QVERIFY(dialog.findChildren<QKeySequenceEdit*>().isEmpty());
+    auto* tabs = dialog.findChild<QTabWidget*>();
+    QVERIFY(tabs);
+    tabs->setCurrentIndex(tabs->count() - 1);
+    tabs->setCurrentIndex(0);
+    tabs->setCurrentIndex(tabs->count() - 1);
+    QCOMPARE(dialog.findChildren<QKeySequenceEdit*>().size(), rows.size());
     auto* one = dialog.findChild<QKeySequenceEdit*>(QStringLiteral("a.one"));
     auto* two = dialog.findChild<QKeySequenceEdit*>(QStringLiteral("a.two"));
     QVERIFY(one);

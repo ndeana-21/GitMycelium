@@ -9387,6 +9387,54 @@ void MainWindow::saveSubmoduleAutoupdate() {
     store.setBool(key + QStringLiteral("/remote"), m_submoduleAutoupdateRemote);
 }
 
+namespace {
+
+GitPreferences readGitPreferences(RepoSession& repo) {
+    GitPreferences values;
+    values.rerere = repo.rerereEnabled();
+    values.rerereAutoupdate = repo.rerereAutoupdate();
+    values.sign = repo.commitSigningEnabled();
+    values.signingKey = repo.configValue(QStringLiteral("user.signingkey"));
+    values.format = repo.configValue(QStringLiteral("gpg.format"));
+    values.gpgProgram = repo.configValue(QStringLiteral("gpg.program"));
+    values.diffTool = repo.externalTool(false);
+    values.mergeTool = repo.externalTool(true);
+    return values;
+}
+
+bool saveGitPreferences(RepoSession& repo, const GitPreferences& before, const GitPreferences& after,
+                        QString* error) {
+    if (before.rerere != after.rerere && !repo.setRerereEnabled(after.rerere, error)) {
+        return false;
+    }
+    if (before.rerereAutoupdate != after.rerereAutoupdate &&
+        !repo.setRerereAutoupdate(after.rerereAutoupdate, error)) {
+        return false;
+    }
+    if (before.diffTool != after.diffTool &&
+        !repo.setExternalTool(false, after.diffTool, error)) {
+        return false;
+    }
+    if (before.mergeTool != after.mergeTool &&
+        !repo.setExternalTool(true, after.mergeTool, error)) {
+        return false;
+    }
+    if (before.sign != after.sign &&
+        !repo.setConfigValue(QStringLiteral("commit.gpgsign"),
+                             after.sign ? QStringLiteral("true") : QStringLiteral("false"),
+                             error)) {
+        return false;
+    }
+    const auto save = [&](const QString& key, const QString& oldValue, const QString& value) {
+        return oldValue == value || repo.setConfigValue(key, value, error);
+    };
+    return save(QStringLiteral("user.signingkey"), before.signingKey, after.signingKey) &&
+           save(QStringLiteral("gpg.format"), before.format, after.format) &&
+           save(QStringLiteral("gpg.program"), before.gpgProgram, after.gpgProgram);
+}
+
+} // namespace
+
 void MainWindow::openPreferences() {
     QStringList remotes;
     remotes.reserve(static_cast<int>(m_remotes.size()));
@@ -9394,57 +9442,60 @@ void MainWindow::openPreferences() {
         remotes << QString::fromStdString(remote.name);
     }
 
-    RererePreferences rerere;
-    if (m_session && m_session->isOpen()) {
-        rerere.available = true;
-        rerere.enabled = m_session->rerereEnabled();
-        rerere.autoupdate = m_session->rerereAutoupdate();
-    }
-
-    ExternalToolsPreferences externalTools;
-    if (m_session && m_session->isOpen()) {
-        externalTools.available = true;
-        externalTools.diffTool = m_session->externalTool(false);
-        externalTools.mergeTool = m_session->externalTool(true);
-        for (const QString& name : m_session->availableExternalTools(false)) {
-            externalTools.diffTools << name;
-        }
-        for (const QString& name : m_session->availableExternalTools(true)) {
-            externalTools.mergeTools << name;
-        }
-    }
-
-    SigningPreferences signing;
-    if (m_session && m_session->isOpen()) {
-        signing.available = true;
-        signing.sign = m_session->commitSigningEnabled();
-        signing.signingKey = m_session->configValue(QStringLiteral("user.signingkey"));
-        signing.format = m_session->configValue(QStringLiteral("gpg.format"));
-        signing.gpgProgram = m_session->configValue(QStringLiteral("gpg.program"));
-    }
-
     // Every bindable command, with the sequence it has now. Per-entity commands
     // (stash.apply:N, branch.<name>) are rebuilt on every refresh and carry no
     // stable name to key a shortcut by, so they are left out.
+    const auto overrides = m_keymap.overrides();
     QList<KeymapRow> keymapRows;
     for (const Command& command : m_commands.commands()) {
         if (command.id.contains(QLatin1Char(':'))) {
             continue;
         }
         keymapRows.append(KeymapRow{command.id, command.title, command.category, command.shortcut,
-                                    m_keymap.effective(command.id, command.shortcut)});
+                                    overrides.value(command.id, command.shortcut)});
     }
     // The palette and the graph's Escape are the window's own, outside the registry.
     const QStringList reserved{QStringLiteral("Ctrl+P"), QStringLiteral("Esc")};
 
-    PreferencesDialog dialog(repositorySettingsPath(), remotes, rerere, keymapRows, reserved,
-                             externalTools, signing, this);
+    const QPointer<RepoSession> session = m_session;
+    std::optional<GitPreferences> initial;
+    PreferencesDialog dialog(repositorySettingsPath(), remotes, keymapRows, reserved, this);
+    if (session && session->isOpen()) {
+        connect(&dialog, &PreferencesDialog::gitPreferencesRequested, &dialog,
+                [session, &dialog, &initial] {
+                    if (session) {
+                        session->readAsync<GitPreferences>(
+                            &dialog, readGitPreferences, [&dialog, &initial](const GitPreferences& values) {
+                                dialog.setGitPreferences(values);
+                                initial = dialog.gitPreferences();
+                            });
+                    }
+                },
+                Qt::SingleShotConnection);
+        // --tool-help probes executables on PATH. Only the Tools page needs it.
+        connect(&dialog, &PreferencesDialog::toolSuggestionsRequested, &dialog,
+                [session, &dialog] {
+                    if (!session) {
+                        return;
+                    }
+                    for (const bool merge : {false, true}) {
+                        session->readAsync<std::vector<QString>>(
+                            &dialog,
+                            [merge](RepoSession& repo) { return repo.availableExternalTools(merge); },
+                            [&dialog, merge](const std::vector<QString>& names) {
+                                dialog.setToolSuggestions(merge, names);
+                            });
+                    }
+                },
+                Qt::SingleShotConnection);
+    }
     if (dialog.exec() != QDialog::Accepted) {
         return;
     }
 
-    // Re-read rather than trust the dialog: QSettings is the one source of truth,
-    // and the same loaders run on every repository open.
+    const int oldTheme = theme::generation();
+    const bool oldAvatars = AvatarStore::instance().enabled();
+    const auto oldDateFormat = m_commitDateFormat;
     loadGraphAnimation();
     loadGraphViewOptions();
     loadSavedAppearance();
@@ -9453,54 +9504,44 @@ void MainWindow::openPreferences() {
     loadPreflight();
     loadPrevention();
     loadSubmoduleAutoupdate();
-    if (rerere.available) {
-        if (dialog.rerereEnabled() != rerere.enabled) {
-            setRerereEnabled(dialog.rerereEnabled());
-        }
-        if (dialog.rerereAutoupdate() != rerere.autoupdate) {
-            setRerereAutoupdate(dialog.rerereAutoupdate());
-        }
+    if (oldTheme != theme::generation()) {
+        applyAppearance();
+    } else if (m_details && (oldDateFormat != m_commitDateFormat ||
+                             oldAvatars != AvatarStore::instance().enabled())) {
+        m_details->refreshTheme();
     }
-    if (externalTools.available) {
-        if (dialog.diffTool() != externalTools.diffTool) {
-            m_session->setExternalTool(false, dialog.diffTool(), nullptr);
-        }
-        if (dialog.mergeTool() != externalTools.mergeTool) {
-            m_session->setExternalTool(true, dialog.mergeTool(), nullptr);
-        }
-    }
-    if (signing.available) {
-        if (dialog.signCommits() != signing.sign) {
-            m_session->setConfigValue(QStringLiteral("commit.gpgsign"),
-                                      dialog.signCommits() ? QStringLiteral("true")
-                                                           : QStringLiteral("false"),
-                                      nullptr);
-        }
-        if (dialog.signingKey() != signing.signingKey) {
-            m_session->setConfigValue(QStringLiteral("user.signingkey"), dialog.signingKey(),
-                                      nullptr);
-        }
-        if (dialog.signingFormat() != signing.format) {
-            m_session->setConfigValue(QStringLiteral("gpg.format"), dialog.signingFormat(), nullptr);
-        }
-        if (dialog.gpgProgram() != signing.gpgProgram) {
-            m_session->setConfigValue(QStringLiteral("gpg.program"), dialog.gpgProgram(), nullptr);
-        }
-        if (m_details) {
-            m_details->setSignCommit(m_session->commitSigningEnabled());
-        }
-    }
-    // A sequence equal to the command's own default is the same as no override.
+
+    bool shortcutsChanged = false;
     for (const KeymapRow& row : dialog.keymapRows()) {
+        if (row.sequence == overrides.value(row.id, row.defaultSequence)) {
+            continue;
+        }
+        shortcutsChanged = true;
         if (row.sequence == row.defaultSequence) {
             m_keymap.reset(row.id);
         } else {
             m_keymap.setOverride(row.id, row.sequence);
         }
     }
-    installCommandShortcuts();
-    applyAppearance();
-    setStatus(QStringLiteral("Preferences saved."));
+    if (shortcutsChanged) {
+        installCommandShortcuts();
+    }
+
+    const GitPreferences edited = dialog.gitPreferences();
+    if (!initial || *initial == edited || !session || session != m_session) {
+        setStatus(QStringLiteral("Preferences saved."));
+        return;
+    }
+    queueWrite(
+        QStringLiteral("Cannot save Git preferences"),
+        [before = *initial, edited](RepoSession& repo, QString* error) {
+            return saveGitPreferences(repo, before, edited, error);
+        },
+        [this](bool ok) {
+            if (ok) {
+                setStatus(QStringLiteral("Preferences saved."));
+            }
+        });
 }
 
 void MainWindow::applyAppearance() {

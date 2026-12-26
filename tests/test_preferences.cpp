@@ -19,10 +19,13 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPushButton>
+#include <QScopeGuard>
 #include <QSettings>
 #include <QSpinBox>
 #include <QStyleFactory>
+#include <QTabWidget>
 #include <QTemporaryDir>
+#include <QTimer>
 #include <QToolBar>
 #include <QToolButton>
 #include <QtTest>
@@ -73,6 +76,7 @@ private slots:
     void theDialogWritesTheAppearance();
     void headlessThemeAndZoom();
     void theToolbarPreferencesButtonIsLive();
+    void gitPreferencesLoadOnDemandAndKeepEdits();
     void theColumnOrderIsRemembered();
     void theCloneDialogGathersTheAnswers();
     void theCoauthorDialogGathersTheAuthors();
@@ -190,9 +194,11 @@ void PreferencesTest::headlessPreferencesSetAndGet() {
 }
 
 void PreferencesTest::theDialogWritesTheKeysTheWindowReads() {
-    RererePreferences rerere;
-    rerere.available = true;
-    PreferencesDialog dialog(m_path, {QStringLiteral("origin")}, rerere);
+    SettingsStore store(m_path);
+    const QString fetchKey =
+        store.repositoryKey(QStringLiteral("autofetch")) + QStringLiteral("/enabled");
+    store.setBool(fetchKey, true);
+    PreferencesDialog dialog(m_path, {QStringLiteral("origin")});
 
     auto* preflight = dialog.findChild<QCheckBox*>(QStringLiteral("preflight"));
     QVERIFY(preflight);
@@ -228,16 +234,14 @@ void PreferencesTest::theDialogWritesTheKeysTheWindowReads() {
     SettingsStore().setBool(SettingsStore::globalKey(QStringLiteral("showMergedCommits")), true);
     SettingsStore().setBool(SettingsStore::globalKey(QStringLiteral("showMergedRemotes")), false);
 
-    const SettingsStore store(m_path);
+    QVERIFY(store.boolValue(fetchKey, false));
     QVERIFY(store.boolValue(store.repositoryKey(QStringLiteral("preflight")), false));
     QVERIFY(!SettingsStore().boolValue(SettingsStore::globalKey(QStringLiteral("graph/animate")),
                                        true));
 }
 
 void PreferencesTest::theDialogWritesTheAppearance() {
-    RererePreferences rerere;
-    rerere.available = true;
-    PreferencesDialog dialog(m_path, {QStringLiteral("origin")}, rerere);
+    PreferencesDialog dialog(m_path, {QStringLiteral("origin")});
 
     auto* themeBox = dialog.findChild<QComboBox*>(QStringLiteral("theme"));
     QVERIFY(themeBox);
@@ -276,20 +280,71 @@ void PreferencesTest::headlessThemeAndZoom() {
     QCOMPARE(out.value(0), QStringLiteral("zoom: 150"));
 }
 
-void PreferencesTest::theToolbarPreferencesButtonIsLive() {
-    MainWindow window;
+static QAction* preferencesAction(MainWindow& window) {
     auto* toolbar = window.findChild<QToolBar*>(QStringLiteral("mainToolBar"));
-    QVERIFY(toolbar);
-    QAction* preferences = nullptr;
+    if (!toolbar) {
+        return nullptr;
+    }
     for (QAction* action : toolbar->actions()) {
         if (action->text() == QStringLiteral("Preferences")) {
-            preferences = action;
-            break;
+            return action;
         }
     }
+    return nullptr;
+}
+
+void PreferencesTest::theToolbarPreferencesButtonIsLive() {
+    MainWindow window;
+    QAction* preferences = preferencesAction(window);
     QVERIFY(preferences);
     QVERIFY(preferences->isEnabled());
     QVERIFY(!preferences->icon().isNull());
+}
+
+void PreferencesTest::gitPreferencesLoadOnDemandAndKeepEdits() {
+    QVERIFY(git(m_path, {"config", "diff.tool", "meld"}));
+    QVERIFY(git(m_path, {"config", "user.signingkey", "original"}));
+    MainWindow window;
+    window.setAsyncReadsEnabled(true);
+    QVERIFY(window.openRepository(m_path));
+    QAction* preferences = preferencesAction(window);
+    QVERIFY(preferences);
+
+    QTimer::singleShot(0, &window, [&] {
+        auto* dialog = window.findChild<PreferencesDialog*>();
+        QVERIFY(dialog);
+        auto dismiss = qScopeGuard([dialog] { dialog->reject(); });
+        auto* tabs = dialog->findChild<QTabWidget*>();
+        auto* key = dialog->findChild<QLineEdit*>(QStringLiteral("signingKey"));
+        auto* tool = dialog->findChild<QComboBox*>(QStringLiteral("diffTool"));
+        QVERIFY(tabs && key && tool);
+        QVERIFY(!key->isEnabled());
+        QCOMPARE(tool->count(), 1);
+        QSignalSpy lookups(dialog, &PreferencesDialog::toolSuggestionsRequested);
+        tabs->setCurrentWidget(key->parentWidget());
+        QVERIFY(!key->isEnabled()); // A queued reply cannot have landed inside the tab change.
+        QTRY_VERIFY(key->isEnabled());
+        QCOMPARE(key->text(), QStringLiteral("original"));
+        QCOMPARE(lookups.count(), 0);
+        key->setText(QStringLiteral("changed"));
+        tabs->setCurrentWidget(tool->parentWidget());
+        QCOMPARE(lookups.count(), 1);
+        QCOMPARE(tool->count(), 1);
+        QCOMPARE(tool->currentText(), QStringLiteral("meld"));
+        tool->setEditText(QStringLiteral("custom"));
+        tabs->setCurrentWidget(key->parentWidget());
+        QCOMPARE(key->text(), QStringLiteral("changed"));
+        dismiss.dismiss();
+        dialog->accept();
+    });
+    preferences->trigger();
+
+    const auto config = [&](const char* name) {
+        return QString::fromStdString(runGit({"config", "--get", name}, m_path.toStdString()).out)
+            .trimmed();
+    };
+    QTRY_COMPARE(config("user.signingkey"), QStringLiteral("changed"));
+    QTRY_COMPARE(config("diff.tool"), QStringLiteral("custom"));
 }
 
 void PreferencesTest::theColumnOrderIsRemembered() {
@@ -377,46 +432,54 @@ void PreferencesTest::theCoauthorDialogGathersTheAuthors() {
 }
 
 void PreferencesTest::theToolsPageCarriesTheChosenTools() {
-    ExternalToolsPreferences tools;
-    tools.available = true;
+    GitPreferences tools;
     tools.diffTool = QStringLiteral("meld");
     tools.mergeTool = QStringLiteral("vimdiff");
-    tools.diffTools = {QStringLiteral("meld"), QStringLiteral("vimdiff"), QStringLiteral("araxis")};
-    tools.mergeTools = {QStringLiteral("vimdiff")};
-
-    PreferencesDialog dialog(QStringLiteral("/repo"), {}, {}, {}, {}, tools);
+    PreferencesDialog dialog(QStringLiteral("/repo"), {});
     auto* diffBox = dialog.findChild<QComboBox*>(QStringLiteral("diffTool"));
     auto* mergeBox = dialog.findChild<QComboBox*>(QStringLiteral("mergeTool"));
     QVERIFY(diffBox && mergeBox);
-    QCOMPARE(dialog.diffTool(), QStringLiteral("meld"));
-    QCOMPARE(dialog.mergeTool(), QStringLiteral("vimdiff"));
+    QVERIFY(!diffBox->isEnabled());
+    dialog.setGitPreferences(tools);
+    QVERIFY(diffBox->isEnabled());
+    QCOMPARE(dialog.gitPreferences().diffTool, tools.diffTool);
+    QCOMPARE(dialog.gitPreferences().mergeTool, tools.mergeTool);
+
+    diffBox->setEditText(QStringLiteral("custom"));
+    diffBox->lineEdit()->setCursorPosition(2);
+    dialog.setToolSuggestions(false, {QStringLiteral("meld"), QStringLiteral("vimdiff")});
+    dialog.setToolSuggestions(true, {QStringLiteral("vimdiff")});
+    QCOMPARE(diffBox->count(), 3);
+    QCOMPARE(diffBox->lineEdit()->cursorPosition(), 2);
+    QCOMPARE(dialog.gitPreferences().diffTool, QStringLiteral("custom"));
+    QCOMPARE(dialog.gitPreferences().mergeTool, tools.mergeTool);
 
     // "git default" is how the page spells "unset", which is what the window writes.
     diffBox->setCurrentIndex(0);
-    QCOMPARE(dialog.diffTool(), QString());
+    QCOMPARE(dialog.gitPreferences().diffTool, QString());
 }
 
 void PreferencesTest::theSigningPageCarriesTheChoices() {
-    SigningPreferences signing;
-    signing.available = true;
+    GitPreferences signing;
     signing.sign = true;
     signing.signingKey = QStringLiteral("ABC");
     signing.format = QStringLiteral("ssh");
     signing.gpgProgram = QStringLiteral("/usr/bin/gpg");
 
-    PreferencesDialog dialog(QStringLiteral("/repo"), {}, {}, {}, {}, {}, signing);
-    QVERIFY(dialog.signCommits());
-    QCOMPARE(dialog.signingKey(), QStringLiteral("ABC"));
-    QCOMPARE(dialog.signingFormat(), QStringLiteral("ssh"));
-    QCOMPARE(dialog.gpgProgram(), QStringLiteral("/usr/bin/gpg"));
+    PreferencesDialog dialog(QStringLiteral("/repo"), {});
+    dialog.setGitPreferences(signing);
+    QVERIFY(dialog.gitPreferences().sign);
+    QCOMPARE(dialog.gitPreferences().signingKey, QStringLiteral("ABC"));
+    QCOMPARE(dialog.gitPreferences().format, QStringLiteral("ssh"));
+    QCOMPARE(dialog.gitPreferences().gpgProgram, QStringLiteral("/usr/bin/gpg"));
 
     auto* keyEdit = dialog.findChild<QLineEdit*>(QStringLiteral("signingKey"));
     auto* formatBox = dialog.findChild<QComboBox*>(QStringLiteral("signingFormat"));
     QVERIFY(keyEdit && formatBox);
     keyEdit->setText(QStringLiteral("XYZ"));
     formatBox->setCurrentIndex(0); // "git default" is unset
-    QCOMPARE(dialog.signingKey(), QStringLiteral("XYZ"));
-    QCOMPARE(dialog.signingFormat(), QString());
+    QCOMPARE(dialog.gitPreferences().signingKey, QStringLiteral("XYZ"));
+    QCOMPARE(dialog.gitPreferences().format, QString());
 }
 
 void PreferencesTest::theToolbarMenuButtonsReserveRoomForTheArrow() {
