@@ -4,6 +4,37 @@ All notable changes to GitMycelium are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.5.0] - 2026-12-27
+
+### Added
+
+- Expand unchanged lines above, between and below edits in a diff.
+- Blame groups adjacent lines from the same commit. Click the commit label
+  to open it, then use the mouse's Back and Forward buttons to retrace
+  your steps through commits and files.
+- Commit details include co-authors, message trailers, the committer,
+  parent commits, the tree ID and signature information.
+- The Files tab shows icons by file type.
+
+### Changed
+
+- Line numbers and change markers sit outside the code in both diff layouts,
+  so tabs stay aligned.
+- Preferences opens without waiting for Git to discover external tools.
+  The Tools tab loads suggestions in the background.
+
+### Fixed
+
+- On Linux, GitMycelium can find the local Wayland session when a terminal
+  has lost its display variables and there is a single private Wayland socket.
+- Saving preferences preserves the auto-fetch setting.
+
+### Downloads
+
+- **Linux x86_64:** `GitMycelium-1.5.0-x86_64.AppImage`.
+- **macOS (Apple Silicon):** `GitMycelium-1.5.0-arm64.dmg`.
+- **Windows x86_64:** `GitMycelium-1.5.0-windows-x86_64.zip`.
+
 ## [1.4.3] - 2026-12-24
 
 ### Changed
