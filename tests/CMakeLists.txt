@@ -408,6 +408,13 @@ add_executable(test_stash_graph test_stash_graph.cpp ${CMAKE_SOURCE_DIR}/src/the
 target_link_libraries(test_stash_graph PRIVATE gmc_ui gmc_model gmc_repo gmc_git gmc_core gmc_theme Qt6::Widgets Qt6::Test)
 add_test(NAME stash_graph COMMAND test_stash_graph)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test(NAME missing_display COMMAND ${CMAKE_COMMAND} -E env
+        --unset=QT_QPA_PLATFORM --unset=DISPLAY --unset=WAYLAND_DISPLAY --unset=WAYLAND_SOCKET
+        --unset=XDG_RUNTIME_DIR --unset=XDG_SESSION_TYPE $<TARGET_FILE:gitmycelium>)
+    set_tests_properties(missing_display PROPERTIES
+        PASS_REGULAR_EXPRESSION "No graphical display.*WAYLAND_DISPLAY" TIMEOUT 10)
+endif()
 
 # A test's outcome must not depend on the machine. git refuses to commit without an
 # identity and a fresh CI runner has none, while a developer's global settings

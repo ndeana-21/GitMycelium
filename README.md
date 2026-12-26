@@ -335,6 +335,11 @@ gitmycelium /path/to/repository   # open a repository directly
 gitmycelium --help                # every command-line option
 ```
 
+On Linux, open the app from a terminal in your desktop session. If the terminal
+lost both `WAYLAND_DISPLAY` and `DISPLAY`, GitMycelium can use a single Wayland
+socket in your private `XDG_RUNTIME_DIR`. With multiple sessions, set
+`WAYLAND_DISPLAY` to the socket name for the desktop you want.
+
 Useful shortcuts: `Ctrl+P` opens the command palette, `Ctrl+F` finds a branch or
 commit, `Ctrl+O` opens a repository and `Ctrl+Shift+O` clones one. `Alt+Up` and `Alt+Down` move to the parent and child
 commit, and `Ctrl+Home` jumps to the tip of the branch. You can rebind shortcuts in

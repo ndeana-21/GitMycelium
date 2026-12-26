@@ -23,9 +23,44 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#elif defined(Q_OS_LINUX)
+#include <QDir>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace {
+
+#ifdef Q_OS_LINUX
+bool prepareDisplay() {
+    for (const char* key : {"QT_QPA_PLATFORM", "DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"}) {
+        if (!qEnvironmentVariableIsEmpty(key)) {
+            return true;
+        }
+    }
+
+    // A terminal started by a user service can lose the display variables.
+    // Never guess a desktop for SSH, a background job or multiple sessions.
+    if (!::isatty(STDIN_FILENO) || qEnvironmentVariableIsSet("SSH_CONNECTION") ||
+        qEnvironmentVariableIsSet("SSH_TTY")) {
+        return false;
+    }
+    const QByteArray runtime = qgetenv("XDG_RUNTIME_DIR");
+    struct stat info {};
+    if (!runtime.startsWith('/') || ::lstat(runtime.constData(), &info) != 0 ||
+        !S_ISDIR(info.st_mode) || info.st_uid != ::geteuid() || (info.st_mode & 0077) != 0) {
+        return false;
+    }
+    const QDir dir(QFile::decodeName(runtime));
+    const auto sockets = dir.entryList({QStringLiteral("wayland-[0-9]*")}, QDir::System | QDir::NoSymLinks);
+    if (sockets.size() != 1) {
+        return false;
+    }
+    const QByteArray path = QFile::encodeName(dir.filePath(sockets.front()));
+    return ::lstat(path.constData(), &info) == 0 && S_ISSOCK(info.st_mode) &&
+           info.st_uid == ::geteuid() && qputenv("WAYLAND_DISPLAY", sockets.front().toUtf8());
+}
+#endif
 
 int probe(const std::string& path) {
     try {
@@ -1086,6 +1121,15 @@ int main(int argc, char* argv[]) {
         return probe(path);
     }
 
+#ifdef Q_OS_LINUX
+    if (!prepareDisplay()) {
+        std::fprintf(stderr,
+                     "GitMycelium: No graphical display. Start from a desktop terminal or set "
+                     "WAYLAND_DISPLAY or DISPLAY for your session.\n"
+                     "For a screenshot without a display, use QT_QPA_PLATFORM=offscreen with --shot.\n");
+        return 1;
+    }
+#endif
     QApplication app(argc, argv);
     // The organization and application names are the *settings* identity: they are
     // the directory and file under `~/.config`, and changing either one reads as a
